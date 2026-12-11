@@ -292,7 +292,7 @@ class H(http.server.BaseHTTPRequestHandler):
  def log_message(self,*a): pass
 http.server.ThreadingHTTPServer(("0.0.0.0",int(os.environ["HTTP_PORT"])),H).serve_forever()' >"/sandbox/http.log" 2>&1 &
     http_pid=$!
-    # Xray 26.3.27 requires an exact leaf pin; never disable TLS verification.
+    # 固定叶证书 pin，永不关闭 TLS 校验（26.3.27 与 26.11.9 均支持 pinnedPeerCertSha256）。
     local cert_pin parse_log="$sandbox/client-parse.log"
     cert_pin=$(openssl x509 -in "$CFG/certs/server.crt" -outform DER | sha256sum | awk '{print $1}')
     [[ "$cert_pin" =~ ^[0-9a-f]{64}$ ]] || fail "invalid private certificate pin"
@@ -518,6 +518,46 @@ EOF
 exit 0
 EOF
   chmod +x /usr/local/bin/caddy
+  # 完整入口回归：WARP 及路由配置在任一锁失败时必须原样保留。
+  eval "$(declare -f _lockdir_acquire | sed '1s/_lockdir_acquire/e2e_original_lockdir_acquire/')"
+  eval "$(declare -f uninstall_warp_official | sed '1s/uninstall_warp_official/e2e_original_uninstall_warp_official/')"
+  local failed warp_mode before_files after_files lock_path
+  warp_status() { echo configured; }
+  uninstall_warp_official() { echo unexpected >"$sandbox/warp-uninstall.hit"; return 99; }
+  for warp_mode in wgcf official; do
+    _db_apply --arg mode "$warp_mode" '.routing = {warp_mode:$mode,warp_official_owned:true,rules:[{target:"sentinel"}]}'
+    printf 'warp-sentinel' >"$CFG/warp.json"
+    for failed in xray singbox traffic db.json; do
+      printf 'stopped-empty-sentinel' >"$CFG/.singbox-stopped-empty"
+      printf 'stale-placeholder-sentinel' >"$WEBROOT_PLACEHOLDER_META"
+      # 主动停服/站点清理的两个状态是契约明确的例外；其余原有文件全部受保护。
+      before_files=$(find "$CFG" -type f ! -name '*.lock.flock' ! -path "$CFG/.singbox-stopped-empty" ! -path "$WEBROOT_PLACEHOLDER_META" -exec sha256sum {} + | sort)
+      _lockdir_acquire() {
+        [[ "$1" == *"$failed.lock" ]] && return 1
+        e2e_original_lockdir_acquire "$@"
+      }
+      rc=0
+      do_uninstall <<< $'y\n' >"$sandbox/uninstall-lock.log" 2>&1 || rc=$?
+      [[ "$rc" -ne 0 ]] || fail "full uninstall $warp_mode/$failed returned success"
+      grep -q '卸载完成' "$sandbox/uninstall-lock.log" && fail "lock failure reported uninstall success"
+      after_files=$(find "$CFG" -type f ! -name '*.lock.flock' -exec sha256sum {} + | sort)
+      assert_eq "$after_files" "$before_files" "full uninstall $warp_mode/$failed changed protected files"
+      grep -q '已保留核心配置、数据库/分流规则、WARP配置及凭据' "$sandbox/uninstall-lock.log" || fail "missing protected-config lock failure reason"
+      grep -q '含自动停服标记及站点归属记录' "$sandbox/uninstall-lock.log" || fail "missing intentional-state cleanup notice"
+      assert_absent "$CFG/.singbox-stopped-empty"
+      assert_absent "$WEBROOT_PLACEHOLDER_META"
+      assert_absent "$sandbox/warp-uninstall.hit"
+      for lock_path in "$CFG/.reload-apply.xray.lock" "$CFG/.reload-apply.singbox.lock" "$CFG/cache/traffic.lock" "$DB_FILE.lock"; do
+        assert_absent "$lock_path"
+        [[ -z "${_LOCK_FD[$lock_path]:-}" && "${_LOCK_DEPTH[$lock_path]:-0}" == 0 ]] || fail "leaked lock ownership: $lock_path"
+      done
+    done
+    _lockdir_acquire() { e2e_original_lockdir_acquire "$@"; }
+  done
+  uninstall_warp_official() { e2e_original_uninstall_warp_official "$@"; }
+  _db_apply '.routing.warp_mode = "wgcf"'
+  echo "PASS: full do_uninstall entry preserves WARP/config/routing and explicitly clears stop/site state at all four lock failures (wgcf + official)"
+  # 仍属于原完整卸载组；所有原有成功/幂等断言继续执行。
   do_uninstall <<< $'y\n'
   assert_absent "$DB_FILE"
   assert_absent "$CFG/config.json"

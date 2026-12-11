@@ -1,8 +1,8 @@
 # vless-aio-hardened 使用手册
 
-> 当前 H20 产品：`3.4.10-h20`，SHA-256 `4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6`（公开仓上一正式版 H17：`f66536a0d74e36e90f461293ca9212669e87b492628e93e9b1900ec9aefbd548`；内部审计基线 H18/H19 未单独公开发行，直升 H20 一并包含 H18、H19 与 H20 全部整改；源自 H14-rc.1 `6ea18a9e5af7ca2802ee6982d478d042ffcbcd4108b3a978c26e50aaf77eaa34` 安全加固）。
+> 当前 H23 产品：`3.4.10-h23`，SHA-256 `f706d7079ca03062a628853f557a2d8578ef06579014da4e42313b20f8916b06`（上一版 H22：`3.4.10-h22` `0d2637523d6aa7c29a10ce839df7d8f339e880beecafe5aba7d37da4afd35b1f`；再上一版 H21：`3.4.10-h21` `d8b39738c5b2627bdf46630bc8edf7ce130b41b2cdfa216f3034c7e1a44fbece`；上一公开正式版 H20：`4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6`；H17：`f66536a0d74e36e90f461293ca9212669e87b492628e93e9b1900ec9aefbd548`；内部审计基线 H18/H19 未单独公开发行；源自 H14-rc.1 `6ea18a9e5af7ca2802ee6982d478d042ffcbcd4108b3a978c26e50aaf77eaa34` 安全加固）。
 >
-> 请使用已核验本地包或本仓 tag 制品；无参启动会初始化/迁移 DB 并同步系统脚本，旧版必须先备份；仅 `--help` 与 `--apply-configs` 按其明确契约执行。新版变更及从 H17 升级必读见 [RELEASE-H20.md](./RELEASE-H20.md)、[RELEASE-H19.md](./RELEASE-H19.md)、[RELEASE-H18.md](./RELEASE-H18.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
+> 请使用已核验本地包或本仓 tag 制品；无参启动会初始化/迁移 DB 并同步系统脚本，旧版必须先备份；仅 `--help` 与 `--apply-configs` 按其明确契约执行。新版变更及升级必读见 [RELEASE-H23.md](./RELEASE-H23.md)、[RELEASE-H22.md](./RELEASE-H22.md)、[RELEASE-H21.md](./RELEASE-H21.md)、[RELEASE-H20.md](./RELEASE-H20.md)、[RELEASE-H19.md](./RELEASE-H19.md)、[RELEASE-H18.md](./RELEASE-H18.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 目录
 
@@ -16,11 +16,11 @@
 8. [命令行与常见操作](#8-命令行与常见操作)
 9. [验证与排障](#9-验证与排障)
 10. [更新与卸载边界](#10-更新与卸载边界)
-11. [H20 验收基线](#11-h20-验收基线)
+11. [H23 验收基线](#11-h23-验收基线)
 
 ## 1. 项目与支持范围
 
-`vless-aio-hardened` 是上游 [`vless-all-in-one`](https://gitlab.com/chil30-group/vless-all-in-one)（Chil30，基线 3.4.10）的第三方加固版服务端脚本。`3.4.10` 仅说明上游基线；本次交付以本手册顶部 H20 SHA 和随包校验清单为准，不将未更新的在线滚动分支当作相同字节。
+`vless-aio-hardened` 是上游 [`vless-all-in-one`](https://gitlab.com/chil30-group/vless-all-in-one)（Chil30，基线 3.4.10）的第三方加固版服务端脚本。`3.4.10` 仅说明上游基线；本次交付以本手册顶部 H23 SHA 和随包校验清单为准，不将未更新的在线滚动分支当作相同字节。
 
 脚本按实际运行核心管理协议：
 
@@ -33,12 +33,30 @@
 主要加固包括：
 
 - 主要用户/协议数据库变更通过 `_db_safe_write` 采用唯一临时文件、目录锁和原子替换，并阻止非删除操作意外清空用户；脚本中的其它 JSON 写入不都经过这条路径。
-- Xray 与 sing-box 默认加入私网和 BitTorrent 出站拦截；sing-box 显式执行 sniff 以识别协议。
+- Xray 与 sing-box 默认加入私网和 BitTorrent 出站拦截；sing-box 显式执行 sniff 以识别协议。Xray 侧的私网拦截是**路由层**规则（`0.0.0.0/8`、`10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.168.0.0/16`、`224.0.0.0/4`、`240.0.0.0/4`、`::/128`、`::1/128`、`fc00::/7`、`fe80::/10` → `block`），因此**本产品默认不支持把代理当作内网/回环跳板**（详见 §1.1）。
 - AnyTLS 的实际入站由 sing-box 生成，支持多用户、多端口、到期/禁用过滤、用户分享链接及真实证书。
 - 菜单更新替换脚本后会尝试重新生成 Xray / sing-box 配置并重载服务；任一自动应用步骤失败时，新脚本与备份会保留、更新流程返回非零并要求人工核对/重建。无论返回值如何，操作后仍须人工验证。
 - 生成 Xray 配置前会先建立日志目录，创建失败立即停止；测试日志根路径必须是绝对路径。
 - Xray 用户增删只走数据库驱动的完整重建；NAT 清理只删除数据库精确归属且已启用的 v4/v6 端口跳跃规则；卸载不按裸进程名终止共享实例；Hysteria2/TUIC 证书只在协议最后一个端口删除后清理；主菜单不隐式同步 Tunnel。
 - 通过通用 `_install_binary` 路径下载核心时，先检查 URL 是否仍含未替换的变量占位符，避免把模板错误伪装成网络 404；其它自定义下载路径不受此守卫覆盖。
+
+### 1.1 私网目标、内网跳板与 Xray 26.11.9+ 的 `finalRules` 默认拦截
+
+**上游变更**：自 `Xray 26.11.9` 起，`freedom` 出站新增默认 `finalRules`，会拦截**非公网目标**（私网、回环、保留段）。命中时日志形如 `proxy/freedom: target blocked by a finalrule: tcp:127.0.0.1:PORT, blackholing connection for Ns`。该默认规则**不能靠清空列表取消**（`{"finalRules": []}` 仍然拦截），只改 `domainStrategy` 也无效；要放行只能显式写 `{"action":"allow", ...}`。`26.3.27` 二进制中不存在 `finalrule` 字样，该机制为 `26.11.9` 新增。
+
+**已验证范围与升级边界。**
+
+- 本产品路由层把 §1 清单中显式列出的 CIDR 送到 `block` 出站；该清单并不覆盖所有非公网或保留地址，例如夹具使用的 `192.0.2.0/24` 未列入。
+- 实测（隔离机、客户端固定 `26.3.27`、只变服务端版本）：含产品私网 `block` 规则的同一配置，对 `127.0.0.1` 目标在 `26.3.27` 与 `26.11.9` 上均为路由层 `block`，`finalRules` 未命中；同一配置对一个公网目标在 `26.11.9` 上 PASS。
+- 上述结果仅覆盖已测目标，不能推广为所有目标升级前后行为一致或 `finalRules` 永不命中。未列入产品 CIDR 的目标仍可能由上游 `finalRules` 拦截；默认安装所取 stable 核心也未在本轮完成全量验证。
+
+**若确实需要内网跳板**：本产品默认不提供该能力。在 `26.11.9+` 上，即使移除路由层的私网 `block` 规则，仍需在 `freedom` 显式写 `finalRules` 放行对应网段，否则默认规则仍会拦截；在 `26.3.27` 等不含该机制的旧版本上则没有这一层要求。两条路径都意味着**回退 C-2 私网 SSRF 拦截**，属**不受支持的定制**，会重新打开内网 SSRF 攻击面；本产品不提供该开关，也不建议这样做。注意：在 `26.11.9+` 上**仅加 `finalRules` 放行而不动路由规则是无效的**（路由层仍会拦截）。
+
+**自检：如何确认自己跑的是产品生成的配置形态**：`$CFG/config.json` 的 `routing.rules` 里应存在一条把上述私网 CIDR 指向 `block` 的 `field` 规则，且 `outbounds` 中的 `freedom` 出站不带 `finalRules`。两者符合时，仅能确认显式 CIDR 覆盖的目标会在路由层被拦截，不能据此保证其它目标不会触发 `finalRules`。
+
+**最小验证**：升级后各取一个目标验证——选择可达的公网目标检查转发；对产品显式 CIDR 覆盖的回环目标检查路由层拦截。其它目标须单独验证，不能由这两个样本推断。
+
+**排障提示**：在 `26.11.9+` 上若日志出现 `target blocked by a finalrule`，说明该目标未被路由层拦截；可能是产品 CIDR 未覆盖的保留目标，也可能是路由规则被修改。应先核对目标地址与 `routing.rules`，不能据此认定配置偏离产品默认形态。
 
 “单文件脚本”不表示离线安装：安装过程会先安装通用系统依赖，再按所选协议下载相应核心或组件。
 
@@ -62,13 +80,13 @@
 ```bash
 sha256sum -c SHA256SUMS
 printf '%s  %s\n' \
-  4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6 \
+  f706d7079ca03062a628853f557a2d8578ef06579014da4e42313b20f8916b06 \
   vless-server.sh | sha256sum -c -
 chmod +x vless-server.sh
 sudo ./vless-server.sh
 ```
 
-制品必须来自已核验的 H20 代码 commit、`v3.4.10-h20` tag 或本地交付包；使用滚动 `master` 下载时务必按上面命令核对 SHA-256。包文件清单见 `SHA256SUMS` 与 [RELEASE-H20.md](./RELEASE-H20.md)。
+制品必须来自已核验的 H23 代码 commit 或本地交付包；使用滚动 `master` 下载时务必按上面命令核对 SHA-256。包文件清单见 `SHA256SUMS` 与 [RELEASE-H23.md](./RELEASE-H23.md)。
 
 无参数运行当前文件进入主菜单时，脚本会尝试把它复制到 `/usr/local/bin/vless-server.sh`，并创建 `/usr/local/bin/vless` 与 `/usr/bin/vless` 软链接；首次协议安装成功后也会再次确保快捷命令存在。只运行 `--help` 等 CLI 分支不会触发这一步。进入菜单后选择 `1 安装协议`；成功后可运行：
 
@@ -79,7 +97,7 @@ sudo /usr/local/bin/vless-server.sh --help
 
 ### 3.2 已有部署：菜单更新的历史行为
 
-**此节说明现有更新器。** 菜单 12 固定公开滚动 `master`；H20 晋升到该源后，更新器取得的即为本修订，并自动与远端 `SHA256SUMS` 交叉核对，但仍须按上文备份并核对。需要最可控的路径时按 3.3 节手工替换。
+**此节说明现有更新器。** 菜单 12 固定公开滚动 `master`；H21 晋升到该源后，更新器取得的即为本修订，并自动与远端 `SHA256SUMS` 交叉核对，但仍须按上文备份并核对。需要最可控的路径时按 3.3 节手工替换。
 
 旧编号版本仍可能按 release/tag 版本号判断，首次迁移需要手工替换；已经采用滚动模式的安装，其更新器行为如下：
 
@@ -91,7 +109,7 @@ sudo /usr/local/bin/vless-server.sh --help
 
 ### 3.3 已有部署：手动替换
 
-H20 可使用手工替换路径：启动前备份现役脚本和配置目录，再按 3.1 校验本地交付包；替换 `/usr/local/bin/vless-server.sh` 后执行 `sudo /usr/local/bin/vless-server.sh --apply-configs`（同时刷新核心配置与 `watchdog.sh`/Alpine init）或进入菜单选择 `14 重建全部配置`，并执行第 9 节验证。菜单 14 与 `--apply-configs` 统一经持锁 `rebuild_and_reload_{xray,singbox}` 在重载前执行预检（`xray run -test` / `sing-box check`）并遵守 `paused`/F04 守卫；任一核心预检失败时保留原配置、不重启该核心并返回非零提示。
+H21 可使用手工替换路径：启动前备份现役脚本和配置目录，再按 3.1 校验本地交付包；替换 `/usr/local/bin/vless-server.sh` 后执行 `sudo /usr/local/bin/vless-server.sh --apply-configs`（同时刷新核心配置与 `watchdog.sh`/Alpine init）或进入菜单选择 `14 重建全部配置`，并执行第 9 节验证。菜单 14 与 `--apply-configs` 统一经持锁 `rebuild_and_reload_{xray,singbox}` 在重载前执行预检（`xray run -test` / `sing-box check`）并遵守 `paused`/F04 守卫；任一核心预检失败时保留原配置、不重启该核心并返回非零提示。
 
 ## 4. 配置文件架构
 
@@ -288,7 +306,7 @@ sing-box check -c /etc/vless-reality/singbox.json
 - 对 WARP 官方客户端区分「本项目使用（`warp_mode=official`）」与「由本项目安装（`warp_official_owned=true`）」：仅当数据库明确记录软件包由本项目安装时，才会断开、停用 `warp-svc` 并卸载 `cloudflare-warp` 软件包；主机原有复用或历史归属未知的官方客户端均会保留软件包与共享服务，仅清理本项目分流集成与 WGCF 配置；
 - 会按 `vless-*` / `xhttp-cdn*` 文件名模式删除 Nginx 配置，不验证文件所有权；共享 Nginx 不会自动 stop/disable，管理员自建的同名前缀文件必须提前备份或改名；
 - 会按通用服务名停止、禁用并删除活动的 `fake-web.service`，不验证是否由本项目创建；仅 Web placeholder 文件的删除会核对身份和内容，管理员修改过的页面会保留；
-- 存在 `certs/` 时会保留证书目录，并一并保留 `cert_domain` 以便下次复用；没有 `certs/` 时会删除整个配置目录；有证书时，卸载只按扩展名清理部分生成文件，`role`、`traffic_interval`、日志、辅助脚本、订阅状态等其它文件也可能留在目录中；
+- 存在 `certs/` 时会保留证书目录，并一并保留 `cert_domain` 以便下次复用；没有 `certs/` 时会删除配置目录内全部内容，仅保留目录本身、`*.lock.flock` 锁文件与仍存在的锁目录（所在目录如 `cache/` 因此保留）；复查仍有残留时返回失败，不显示卸载完成；有证书时，卸载只按扩展名清理部分生成文件，`role`、`traffic_interval`、日志、辅助脚本、订阅状态等其它文件也可能留在目录中；
 - Xray、sing-box、Snell 等核心二进制通常保留，脚本会显示进一步删除命令。若卸载开始前能由数据库、join 文件或项目 `Caddyfile` 证明本项目用过 NaïveProxy，脚本只通过 `vless-naive` 服务边界停止；`/usr/local/bin/caddy` 始终保留，确认无其它 unit/站点引用后才能手动删除；
 - 完全卸载会移除本项目的流量同步与到期检查 cron 条目；仍请在卸载后用 `crontab -l` 核对没有残留 `--sync-traffic` / `--check-expire` 任务；
 - 不会自动停止或卸载菜单 9 配置的 cloudflared / CF Tunnel，也不会删除 BBR 的 sysctl 配置；这些功能应先在各自菜单中单独停用、删除或恢复；
@@ -297,11 +315,15 @@ sing-box check -c /etc/vless-reality/singbox.json
 
 “完全卸载”并不等于删除所有证书、核心二进制或主机级副作用。执行前备份配置、root crontab、iptables/ip6tables、相关 sysctl 与共享服务状态；如需连证书和整个配置目录一并删除，必须按脚本最后显示的命令另行操作。
 
-## 11. H20 验收基线
+## 11. H23 验收基线
 
-H20 产品 SHA-256 为 `4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6`（握手 `3.4.10-h20`；公开仓上一正式版 H17 为 `f66536a0d74e36e90f461293ca9212669e87b492628e93e9b1900ec9aefbd548`；内部审计基线 H18/H19 未单独公开发行），相对 H14-rc.1（`6ea18a9e…eaa34`）累计完成初始审计 P0/P1/关键 P2、H16/H17 外部审计与复审，以及 H18–H20 全维度安全加固、类级同类自审与深模块收敛全部整改，详见 [docs/AUDIT-H14-RC1.md](./docs/AUDIT-H14-RC1.md)、[docs/REMEDIATION-AND-ARCHITECTURE.md](./docs/REMEDIATION-AND-ARCHITECTURE.md)、[RELEASE-H18.md](./RELEASE-H18.md)、[RELEASE-H19.md](./RELEASE-H19.md) 与 [RELEASE-H20.md](./RELEASE-H20.md)。
+H23 产品 SHA-256 为 `f706d7079ca03062a628853f557a2d8578ef06579014da4e42313b20f8916b06`（握手 `3.4.10-h23`；上一版 H22 为 `0d2637523d6aa7c29a10ce839df7d8f339e880beecafe5aba7d37da4afd35b1f`；上一公开正式版 H20 为 `4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6`），在 H22 基线上修复卸载快捷命令清理回归：H22 制品包含此前为让「快捷命令清理失败可见」而加入的逐路径 `[[ -e ]]`/`[[ -L ]]` 前置判断，而该判断在隔离测试夹具中查的是**未映射的真实路径**（`tests/test-webroot-ownership.sh` 用 `rm()` 覆写把 `/usr/bin/vless` 映射到隔离根 `$WORK_ROOT/root/usr-bin/vless`），于是 `/usr/bin/vless` 这一项的删除被跳过、隔离路径残留触发 `FAIL: uninstall left isolated shortcut`；H23 去掉前置判断，改为「无条件尝试删除 + 删后复查」，仅当 `rm` 返回非零或删后复查仍存在时才计入失败清单并返回非零，H22 的清单汇总、失败可见与「标记仅在快捷命令清理后才移除」语义不变。该回归由 QA 流程 L4b（隔离命名空间 E2E，`tests/run-ci.sh webroot-e2e`）发现——基线 `9343392`(H21) PASS、`f0e56d9`(H22) FAIL、打上修法后 PASS；U2 CI 的容器 runner 对 `webroot-e2e` 是条件跳过（`::warning::`），该用例在所述 U2 运行条件下未被执行（未执行 ≠ 已通过），故回归由 L4b 补出，详见 [RELEASE-H23.md](./RELEASE-H23.md)。
 
-CI 入口为 `bash tests/run-ci.sh <mode>`，模式：`syntax`、`static`（ShellCheck error 级 + 强制 8 项 `scripts/check-static-invariants.py` 静态结构不变量门禁）、`unit`（`--awk-bin mawk|gawk` 各一遍，含真实函数体变异自检与文档一致性契约校验）、`xray-e2e`、`auth-e2e`、`singbox-e2e`（固定 Xray 26.3.27 / sing-box 1.14.4）、`stateful-upgrade`（H13/H14 → H20 真实制品升级）、`webroot-e2e`、`installer-e2e`（Docker 10 组生命周期，无网络、TEST-NET 靶机，同时断言回环仍被阻断与真实 `--apply-configs` 入口）。工作流使用完整历史检出（`fetch-depth: 0`），否则 `stateful-upgrade` 会因找不到历史基线而失败。
+H22 验收基线（历史）：H22 产品 SHA-256 为 `0d2637523d6aa7c29a10ce839df7d8f339e880beecafe5aba7d37da4afd35b1f`（握手 `3.4.10-h22`；上一版 H21 为 `d8b39738c5b2627bdf46630bc8edf7ce130b41b2cdfa216f3034c7e1a44fbece`；上一公开正式版 H20 为 `4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6`），在 H21 基线上让「卸载失败后重试卸载」可用且可验证：`do_uninstall` 在四把锁全部持有且用户确认后建立逐字节校验的 `$CFG/.uninstall.pending` 标记、新增 `_uninstall_pending` 谓词（拒绝符号链接，用 `cmp -s` 逐字节比对以规避命令替换剥尾随换行与丢弃 NUL）、失败时释放已取得的锁并保留配置、清理阶段排除 `certs/` 目录、快捷命令清理失败与标记移除失败均返回非零并保留可重试状态、主菜单在待处理态只提供 `13 重试完全卸载`，并新增 `tests/test-h21-uninstall-retry.sh` 与 `tests/test-h21-uninstall-menu.sh` 两套离线回归，详见 [RELEASE-H22.md](./RELEASE-H22.md)。
+
+H21 验收基线（历史）：H21 产品 SHA-256 为 `d8b39738c5b2627bdf46630bc8edf7ce130b41b2cdfa216f3034c7e1a44fbece`（握手 `3.4.10-h21`；上一公开正式版 H20 为 `4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6`），在 H20 基线上修复新版 Xray 预检扩展名限制与 BusyBox 兼容性，并合入候选期复核遗留项 5.1–5.5（暂存残留回收、目录型发布目标拒绝、卸载共享发布锁、INV-9 静态不变量、5.5 采用备选 b：CI 固定核心维持 Xray 26.3.27 并以严格桩在单元层证伪扩展名回归——候选期 `installer-e2e` 在 `26.11.9` 下的失败已于 2026-12-04 复核更正为**夹具假象**（`26.11.9` 起 `freedom` 默认 `finalRules` 拦截 loopback/TEST-NET 靶机；候选期四臂归因实验中仅以 `allowInsecure` 替代 pin 的臂 C 因该字段已移除、客户端未启动而无效，臂 A/B/D 的失败同由默认 `finalRules` 解释），VLESS WS+TLS 已测目标的数据面通过，详见本手册 §1.1），详见 [RELEASE-H21.md](./RELEASE-H21.md) 与 [RELEASE-H20.md](./RELEASE-H20.md)。
+
+CI 入口为 `bash tests/run-ci.sh <mode>`，模式：`syntax`、`static`（ShellCheck error 级 + 强制 9 项 `scripts/check-static-invariants.py` 静态结构不变量门禁）、`unit`（`--awk-bin mawk|gawk` 各一遍，含真实函数体变异自检与文档一致性契约校验）、`xray-e2e`、`auth-e2e`、`singbox-e2e`（固定 Xray 26.3.27 / sing-box 1.14.4）、`stateful-upgrade`（H13/H14 → 当前候选制品真实升级）、`webroot-e2e`、`installer-e2e`（Docker 10 组生命周期，无网络、TEST-NET 靶机，同时断言回环仍被阻断与真实 `--apply-configs` 入口）。工作流使用完整历史检出（`fetch-depth: 0`），否则 `stateful-upgrade` 会因找不到历史基线而失败。
 
 边界：CI Web 只覆盖函数/HTTP/service spy；Docker 为私有 leaf pin，不证明公网 CA、强沙箱或自动回滚；干净 Debian/systemd 与 Alpine/OpenRC 的真实 init 全生命周期未自动化；sing-box 协议、`ss-legacy`、SOCKS5 无逐用户流量计量。
 
@@ -310,3 +332,5 @@ CI 入口为 `bash tests/run-ci.sh <mode>`，模式：`syntax`、`static`（Shel
 安装只需要 `vless-server.sh` 与校验文件；`tests/` 与 `.github/` 属于仓库自身的测试与 CI 基础设施，不参与安装，也不随发行制品提供。
 
 本仓为第三方补丁副本，版权与主要设计归原项目作者；请遵守适用许可与当地法律法规，仅用于合法用途。
+
+卸载补充：无证书且按全局锁序取得两把配置发布锁及流量、数据库锁后，清除订阅令牌、分享链接及其它残留；保留所有 `*.lock.flock` 文件 inode 与其它锁目录，本次取得的锁目录在结束时释放。清理后复查仍有非锁残留时，先释放全部锁再返回失败，不显示卸载完成。有证书时维持既有保留行为。任一锁获取失败时释放已取得的锁、保留配置并返回失败；锁前服务、定时任务和站点清理可能已执行，核心配置、数据库/分流规则、WARP 配置及凭据保留，需重新执行卸载完成清理。主动停服会清除 `.singbox-stopped-empty`，站点清理会清除 `webroot-placeholder.meta`；这两个操作状态明确不在锁失败保留承诺内，删除它们不会绕过核心配置/数据库的锁保护。WARP 外部组件卸载及数据库归属回写均在四锁成功后执行，配置与分流数据库由锁后统一清理。

@@ -54,6 +54,17 @@ if [[ "$1" == api && "$2" == statsquery ]]; then
     exit 0
 fi
 if [[ "$1" == run && "$2" == -test ]]; then
+    cfg=""
+    for ((i=1; i<=$#; i++)); do
+        if [[ "${!i}" == "-c" ]]; then
+            j=$((i + 1))
+            cfg="${!j:-}"
+        fi
+    done
+    if [[ -n "$cfg" && "$cfg" != *.json ]]; then
+        echo "main/confloader/external: unsupported config file extension: $cfg" >&2
+        exit 23
+    fi
     [[ "${XRAY_TEST_RC:-0}" == 0 ]] || { echo "bad config" >&2; exit "${XRAY_TEST_RC}"; }
     exit 0
 fi
@@ -395,7 +406,10 @@ J
     generate_xray_config 2>/dev/null; rc=$?
     check 'F2 all-inbounds-failed is reported as failure'        test "$rc" -ne 0
     check 'F2 failed render keeps the previous config byte-for-byte' eq "$(sha256sum "$CFG/config.json" | awk '{print $1}')" "$before"
-    check 'F2 no staging files are left behind'                  bash -c '! ls "$1"/config.json.* >/dev/null 2>&1' _ "$CFG"
+    # 两条断言必须分开写：单条 `ls` 同时收两个 glob 时，只要有一个 glob 未匹配就会返回非零，
+    # 前置 `!` 会把「仍有残留」翻成通过（假绿）。
+    check 'F2 no legacy staging files are left behind'            bash -c '! ls -d "$1"/config.json.* >/dev/null 2>&1' _ "$CFG"
+    check 'F2 no stage dirs are left behind'                      bash -c '! ls -d "$1"/.config.json.stage.* >/dev/null 2>&1' _ "$CFG"
     eval "$real_add"
 
     # 真正的「全部用户禁用」仍是合法状态：写出只剩 api 入站的配置并返回 0
@@ -415,8 +429,56 @@ J
     generate_xray_config 2>/dev/null; rc=$?
     check 'F2 valid render succeeds'                             eq "$rc" 0
     check 'F2 valid render contains the active credential'       grep -q aaaa "$CFG/config.json"
-    check 'F2 xray run -test was used as a pre-flight'           grep -q 'run -test -format json -c' "$XLOG"
+    check 'F2 xray run -test was used as a pre-flight with .json stage' grep -Eq 'run -test -format json -c .*\.json$' "$XLOG"
     check 'F2 config.json stays 0600'                            eq "$(stat -c %a "$CFG/config.json")" 600
+    check 'F2 success path leaves no stage dir behind'           bash -c '! ls -d "$1"/.config.json.stage.* >/dev/null 2>&1' _ "$CFG"
+
+    # 空产物必须被拒绝：`jq empty` 对空文件返回 0（零文档），若不显式判空就会把空配置发布上线
+    good=$(sha256sum "$CFG/config.json" | awk '{print $1}')
+    real_render=$(declare -f _generate_xray_config_render)
+    _generate_xray_config_render() { : >"$_XRAY_OUT"; return 0; }   # 产出空配置但谎报成功
+    generate_xray_config 2>/dev/null; rc=$?
+    check 'F2 empty render is rejected (jq empty accepts empty input)' test "$rc" -ne 0
+    check 'F2 ...and keeps the last good config'                 eq "$(sha256sum "$CFG/config.json" | awk '{print $1}')" "$good"
+    check 'F2 ...and leaves no stage dir after empty render'     bash -c '! ls -d "$1"/.config.json.stage.* >/dev/null 2>&1' _ "$CFG"
+    eval "$real_render"
+
+    # ── H21 复核 5.1：被 SIGKILL/断电打断遗留的暂存目录，必须在下次持锁生成时被回收 ──
+    mkdir -p "$CFG/.config.json.stage.ABCDEF"
+    echo '{"leftover":"stale stage from a killed run"}' >"$CFG/.config.json.stage.ABCDEF/config.json"
+    : >"$CFG/.config.json.stage.NOTADIR"   # 同名普通文件：回收逻辑只允许删目录
+    generate_xray_config 2>/dev/null; rc=$?
+    check 'F2 (5.1) successful render reclaims an abandoned stage dir' test ! -e "$CFG/.config.json.stage.ABCDEF"
+    check 'F2 (5.1) reclaim never deletes a plain file'                test -e "$CFG/.config.json.stage.NOTADIR"
+    rm -f "$CFG/.config.json.stage.NOTADIR"
+
+    # ── H21 复核 5.2：目标已是目录时禁止发布（否则 `mv -f src dir` 会把配置搬进目录并返回 0）──
+    mkdir -p "$SEC/pub/dir"; printf 'A' >"$SEC/pub/src_dir"; printf 'B' >"$SEC/pub/src_ok"
+    _atomic_publish_config "$SEC/pub/src_dir" "$SEC/pub/dir" 2>/dev/null; rc=$?
+    check 'F2 (5.2) publish helper refuses a directory target'         test "$rc" -ne 0
+    check 'F2 (5.2) ...and leaves the staged source in place'          test -e "$SEC/pub/src_dir"
+    check 'F2 (5.2) ...and does not move it inside the directory'      test ! -e "$SEC/pub/dir/src_dir"
+    _atomic_publish_config "$SEC/pub/src_ok" "$SEC/pub/final" 2>/dev/null; rc=$?
+    check 'F2 (5.2) publish helper still replaces a regular target'    bash -c '[[ "$1" -eq 0 && "$(cat "$2")" == B && ! -e "$3" ]]' _ "$rc" "$SEC/pub/final" "$SEC/pub/src_ok"
+
+    # 生成器层：config.json 被外部换成目录时必须失败，且不静默「搬进目录」当作成功
+    mv "$CFG/config.json" "$CFG/config.json.good"
+    mkdir "$CFG/config.json"
+    generate_xray_config 2>/dev/null; rc=$?
+    check 'F2 (5.2) generator fails when config.json is a directory'   test "$rc" -ne 0
+    check 'F2 (5.2) ...and nothing was moved into that directory'      test -z "$(ls -A "$CFG/config.json")"
+    check 'F2 (5.2) ...and no stage dir leaks on the refusal'          bash -c '! ls -d "$1"/.config.json.stage.* >/dev/null 2>&1' _ "$CFG"
+    rmdir "$CFG/config.json"; mv "$CFG/config.json.good" "$CFG/config.json"
+
+    # ── H21 复核 5.5（备选 b）：严格桩复刻上游 >=26.11.9 的扩展名拒绝 ──
+    # 上游 >=26.11.9 对 `-c` 目标无 `.json` 扩展名时直接 rc=23（即使显式 `-format json`）。
+    # CI 固定核心维持 26.3.27（候选期失败归因为 finalRules 拦截夹具目标，见 USAGE §1.1），
+    # 因此该类回归由 install_fake_xray 严格桩在单元层持续证伪，而不是只靠真实二进制兜底。
+    # 这两条是「桩是否真的严格」的敏感性证明：缺了它，桩可能静默放行而无任何断言失败。
+    check 'F2 (5.5) strict stub rejects extension-less -c path with rc=23' \
+        bash -c '"$1" run -test -format json -c "$2/noext-stage" >/dev/null 2>&1; [[ $? -eq 23 ]]' _ "$SEC/bin/xray" "$SEC"
+    check 'F2 (5.5) strict stub accepts a .json -c path' \
+        bash -c '"$1" run -test -format json -c "$2/config.json" >/dev/null 2>&1' _ "$SEC/bin/xray" "$SEC"
 
     # xray run -test 失败：保留上一份配置
     good=$(sha256sum "$CFG/config.json" | awk '{print $1}')
@@ -426,6 +488,8 @@ J
     XRAY_TEST_RC=1 generate_xray_config 2>/dev/null; rc=$?
     check 'F2 failing xray pre-flight rejects the new config'    test "$rc" -ne 0
     check 'F2 ...and keeps the last good config'                 eq "$(sha256sum "$CFG/config.json" | awk '{print $1}')" "$good"
+    check 'F2 ...and cleans up stage dir on xray test failure'   bash -c '! ls -d "$1"/.config.json.stage.* >/dev/null 2>&1' _ "$CFG"
+    check 'F2 ...and leaves no legacy staging file either'       bash -c '! ls -d "$1"/config.json.* >/dev/null 2>&1' _ "$CFG"
 
     # 失败路径下 rebuild 不得重启服务
     svc() { echo "svc $*" >>"$SEC/svc.log"; [[ "$1" == status ]]; }
@@ -463,7 +527,96 @@ sec_nginx() ( fresh_env nginx
     check 'F12 rejects a hostile domain'                         test "$rc" -ne 0
 )
 
-for sec in sec_quota sec_traffic sec_lock sec_integrity sec_expiry sec_batch_expire sec_cron sec_user_rc sec_render sec_nginx; do
+
+# 仅执行真实卸载函数的配置清理段，隔离服务、软件包和系统路径操作。
+sec_uninstall_config() (
+    fresh_env uninstall_config
+    local body rc failed held lock inode sb_inode db_inode tr_inode
+    body=$(sed -n '/^    _info "删除配置目录\.\.\."/,/^    _info "删除快捷命令\.\.\."/p' "$PRODUCT")
+    [[ -n "$body" ]] || { echo 'FAIL missing uninstall config section' >>"$RESULTS"; return 1; }
+    eval "uninstall_config_section() { $body
+    }"
+    eval "$(declare -f _lockdir_acquire | sed '1s/_lockdir_acquire/original_lockdir_acquire/')"
+    eval "$(declare -f _lockdir_release | sed '1s/_lockdir_release/original_lockdir_release/')"
+    # 发布/流量/数据库锁失败组合：任一失败必须保留全部配置，并释放已取得的锁。
+    for failed in xray singbox traffic db.json both; do
+        printf 'config' >"$CFG/config.json"
+        printf 'vless://secret' >"$CFG/join.txt"; printf 'token' >"$CFG/sub_uuid"
+        mkdir -p "$CFG/.config.json.stage.ACTIVE"
+        printf 'stage' >"$CFG/.config.json.stage.ACTIVE/config.json"
+        : >"$SEC/held"
+        _lockdir_acquire() {
+            [[ "$failed" == both || "$1" == *"$failed.lock" ]] && return 1
+            printf '%s\n' "$1" >>"$SEC/held"
+        }
+        _lockdir_release() { sed -i '\|^'"$1"'$|d' "$SEC/held"; }
+        uninstall_config_section 2>"$SEC/error"; rc=$?
+        check "uninstall $failed lock failure returns failure" test "$rc" -ne 0
+        check "uninstall $failed lock failure reports preserved config" grep -q '已保留核心配置' "$SEC/error"
+        check "uninstall $failed lock failure preserves config" grep -q config "$CFG/config.json"
+        check "uninstall $failed lock failure preserves share links" grep -q secret "$CFG/join.txt"
+        check "uninstall $failed lock failure preserves subscription token" grep -q token "$CFG/sub_uuid"
+        check "uninstall $failed lock failure reports attempted service removal" grep -q '已尝试停止服务并删除服务单元' "$SEC/error"
+        check "uninstall $failed lock failure preserves active stage" grep -q stage "$CFG/.config.json.stage.ACTIVE/config.json"
+        check "uninstall $failed lock failure releases acquired locks" test ! -s "$SEC/held"
+    done
+    # 恢复真实锁实现。清理被拒（find -delete 无效）时必须释放全部锁、返回失败且无成功提示。
+    _lockdir_acquire() { original_lockdir_acquire "$@"; }
+    _lockdir_release() { original_lockdir_release "$@"; }
+    mkdir -p "$CFG/cache"; : >>"$CFG/cache/traffic.lock.flock"; : >>"$CFG/db.json.lock.flock"
+    db_inode=$(_lock_inode "$CFG/db.json.lock.flock"); tr_inode=$(_lock_inode "$CFG/cache/traffic.lock.flock")
+    printf 'vless://secret' >"$CFG/join.txt"
+    find() { [[ " $* " == *" -delete "* ]] && return 1; command find "$@"; }
+    uninstall_config_section >"$SEC/refuse.out" 2>&1; rc=$?
+    unset -f find
+    check 'uninstall cleanup refusal returns failure' test "$rc" -ne 0
+    check 'uninstall cleanup refusal reports residue' grep -q '配置残留清理失败' "$SEC/refuse.out"
+    check 'uninstall cleanup refusal prints no success' bash -c '! grep -q "✓" "$1"' _ "$SEC/refuse.out"
+    check 'uninstall cleanup refusal leaves credential for rerun' grep -q secret "$CFG/join.txt"
+    check 'uninstall cleanup refusal preserves db flock inode' eq "$(_lock_inode "$CFG/db.json.lock.flock")" "$db_inode"
+    check 'uninstall cleanup refusal preserves traffic flock inode' eq "$(_lock_inode "$CFG/cache/traffic.lock.flock")" "$tr_inode"
+    for lock in .reload-apply.xray.lock .reload-apply.singbox.lock cache/traffic.lock db.json.lock; do
+        check "uninstall cleanup refusal releases $lock" test ! -d "$CFG/$lock"
+    done
+    # 释放第一把锁时模拟等待者立即接管并写入。
+    _lockdir_release() {
+        original_lockdir_release "$1"
+        printf 'new writer' >"$CFG/config.json"
+    }
+    for held in without_cert with_cert; do
+        [[ "$held" == without_cert ]] || { mkdir -p "$CFG/certs"; printf cert >"$CFG/certs/test.pem"; }
+        lock="$CFG/.reload-apply.xray.lock.flock"
+        : >>"$lock"
+        inode=$(_lock_inode "$lock")
+        printf 'vless://secret' >"$CFG/join.txt"; printf 'token' >"$CFG/sub_uuid"; : >"$CFG/paused"
+        mkdir -p "$CFG/cache"; : >>"$CFG/cache/traffic.lock.flock"; : >>"$CFG/db.json.lock.flock"
+        printf 'x' >"$CFG/cache/traffic.raw.1"
+        : >>"$CFG/.reload-apply.singbox.lock.flock"
+        sb_inode=$(_lock_inode "$CFG/.reload-apply.singbox.lock.flock")
+        db_inode=$(_lock_inode "$CFG/db.json.lock.flock"); tr_inode=$(_lock_inode "$CFG/cache/traffic.lock.flock")
+        uninstall_config_section; rc=$?
+        if [[ "$held" == without_cert ]]; then
+            check "uninstall $held removes share links" test ! -e "$CFG/join.txt"
+            check "uninstall $held removes subscription token" test ! -e "$CFG/sub_uuid"
+            check "uninstall $held removes pause marker" test ! -e "$CFG/paused"
+            check "uninstall $held removes cache residue" test ! -e "$CFG/cache/traffic.raw.1"
+            check "uninstall $held preserves singbox flock inode" eq "$(_lock_inode "$CFG/.reload-apply.singbox.lock.flock")" "$sb_inode"
+            check "uninstall $held preserves db flock inode" eq "$(_lock_inode "$CFG/db.json.lock.flock")" "$db_inode"
+            check "uninstall $held preserves traffic flock inode" eq "$(_lock_inode "$CFG/cache/traffic.lock.flock")" "$tr_inode"
+        fi
+        check "uninstall $held success" test "$rc" -eq 0
+        check "uninstall $held preserves waiting writer output after release" grep -q 'new writer' "$CFG/config.json"
+        check "uninstall $held preserves flock inode" eq "$(_lock_inode "$lock")" "$inode"
+        check "uninstall $held reclaims abandoned stages" test ! -d "$CFG/.config.json.stage.ACTIVE"
+        check "uninstall $held releases xray directory lock" test ! -d "$CFG/.reload-apply.xray.lock"
+        check "uninstall $held releases singbox directory lock" test ! -d "$CFG/.reload-apply.singbox.lock"
+        check "uninstall $held releases traffic directory lock" test ! -d "$CFG/cache/traffic.lock"
+        check "uninstall $held releases db directory lock" test ! -d "$CFG/db.json.lock"
+    done
+    check 'uninstall preserves certificate content' grep -q cert "$CFG/certs/test.pem"
+)
+
+for sec in sec_quota sec_traffic sec_lock sec_integrity sec_expiry sec_batch_expire sec_cron sec_user_rc sec_render sec_nginx sec_uninstall_config; do
     printf '\n########## %s ##########\n' "$sec"
     before_fail=$(grep -c '^FAIL' "$RESULTS" || true)
     "$sec" 2>"$TMP/$sec.err"

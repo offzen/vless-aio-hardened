@@ -4,7 +4,7 @@
 
 ## 功能概览
 
-- 单文件安装与管理脚本：`vless-server.sh`（当前版本 `3.4.10-h20`）
+- 单文件安装与管理脚本：`vless-server.sh`（当前版本 `3.4.10-h23`）
 - 支持 Xray、sing-box 与独立服务协议；多协议可共存，Xray / sing-box 托管协议支持多端口与逐用户管理
 - 凭据与状态文件统一最小权限（`0600`）与原子写入：唯一临时文件、分层 `flock` + 目录锁、异常清空护栏，全仓零 `eval`、敏感凭据与订阅 URL 经 `curl -K -` 隐藏不进入进程命令行或 `/tmp`
 - Xray / sing-box 默认优先拦截私网目标（含 IPv4/IPv6 回环与 CGNAT）与 BitTorrent 出站流量
@@ -13,7 +13,7 @@
 - 真实证书校验统一使用系统 CA 链、SAN 主机名、有效期与公私钥配对验证并拒绝自签伪造；外部订阅默认开启严格证书校验，并对 YAML/URI 字段执行控制字符拒绝与注入清洗
 - 内置更新器支持新进程配置重载与 `watchdog.sh`/Alpine init 刷新（`--apply-configs`）、防降级检查及官方源 SHA-256/ELF 校验；通用下载器拒绝含未替换占位符的 URL 与非可信第三方代理
 
-详细的支持范围、安装/升级步骤、菜单说明、用户管理、证书与排障见 [USAGE.md](USAGE.md)；H20 完整变更与从 H17 升级必读见 [RELEASE-H20.md](RELEASE-H20.md)、[RELEASE-H19.md](RELEASE-H19.md)、[RELEASE-H18.md](RELEASE-H18.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+详细的支持范围、安装/升级步骤、菜单说明、用户管理、证书与排障见 [USAGE.md](USAGE.md)；H23 修复与变更见 [RELEASE-H23.md](RELEASE-H23.md)、[RELEASE-H22.md](RELEASE-H22.md)、[RELEASE-H21.md](RELEASE-H21.md)、[RELEASE-H20.md](RELEASE-H20.md)、[RELEASE-H19.md](RELEASE-H19.md)、[RELEASE-H18.md](RELEASE-H18.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 支持环境
 
@@ -76,19 +76,21 @@ sudo /usr/local/bin/vless-server.sh --help
 - `migrate-anytls-singbox.sh`：独立 AnyTLS 到 sing-box 托管模式的迁移脚本
 - `README.md`：项目入口与安装说明
 - `USAGE.md`：完整使用手册
-- `RELEASE-H15.md` .. `RELEASE-H20.md`：各版本发布与升级手册
+- `RELEASE-H15.md` .. `RELEASE-H23.md`：各版本发布与升级手册
 - `CHANGELOG.md` / `FIXES.md`：版本更新清单与修复摘要
 - `SHA256SUMS`：文件哈希清单（供在线更新与离线包校验）
 
 ## 发行身份与验证
 
-H20 全维度加固版交付身份：
+H23 版本交付身份：
 
-- 发布版本 / Tag：`v3.4.10-h20`（脚本 `readonly VERSION="3.4.10-h20"`）
-- `vless-server.sh` SHA-256：`4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6`
-- 上一公开正式版 H17：`v3.4.10-h17`（`f66536a0d74e36e90f461293ca9212669e87b492628e93e9b1900ec9aefbd548`）；H18（`3.4.10-h18`）与 H19（`3.4.10-h19`）为内部审计与自审基线未单独公开发行，从 `v3.4.10-h17` 直升 `v3.4.10-h20` 将一并包含 H18、H19 与 H20 全部整改
+- 兼容握手：`3.4.10-h23`（脚本 `readonly VERSION="3.4.10-h23"`）
+- `vless-server.sh` SHA-256：`f706d7079ca03062a628853f557a2d8578ef06579014da4e42313b20f8916b06`
+- 上一版 H22：`3.4.10-h22`（`0d2637523d6aa7c29a10ce839df7d8f339e880beecafe5aba7d37da4afd35b1f`）
+- 再上一版 H21：`3.4.10-h21`（`d8b39738c5b2627bdf46630bc8edf7ce130b41b2cdfa216f3034c7e1a44fbece`）
+- 上一公开正式版 H20：`v3.4.10-h20`（`4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6`）
 
-本仓通过自动化 CI 覆盖 Bash 语法、ShellCheck 静态检查、8 项静态结构不变量门禁、版本抬升闸门、`mawk`/`gawk` 双引擎单元测试与真变异验证、状态升级回归、Xray/sing-box 原生配置与数据面 E2E 以及隔离安装器测试。
+本仓通过自动化 CI 覆盖 Bash 语法、ShellCheck 静态检查、9 项静态结构不变量门禁、版本抬升闸门、`mawk`/`gawk` 双引擎单元测试与真变异验证、状态升级回归、Xray/sing-box 原生配置与数据面 E2E 以及隔离安装器测试。
 
 ## 归属
 

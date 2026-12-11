@@ -1,5 +1,42 @@
 # Changelog
 
+## H23 — 快捷命令清理回归修复（2026-12-10）
+
+兼容握手：`3.4.10-h23`。产品 SHA-256：`f706d7079ca03062a628853f557a2d8578ef06579014da4e42313b20f8916b06`。详见 [RELEASE-H23.md](./RELEASE-H23.md)。
+
+- **回归缺陷（进入 H22 制品）**：为让快捷命令清理「失败可见」，`6761238`（当时 VERSION 仍为 `3.4.10-h21`）把单条 `rm -f /usr/local/bin/vless /usr/local/bin/vless.sh /usr/local/bin/vless-server.sh /usr/bin/vless 2>/dev/null` 改为逐路径循环，并在删除前加了 `[[ -e "$_shortcut_path" || -L "$_shortcut_path" ]]` 前置判断；`813176e` 随后把版本抬到 `3.4.10-h22`，逻辑未变，故该逻辑**进入了 H22 制品**。`rm -f` 本身幂等、对缺失路径静默，前置判断对真实主机没有收益，只引入 TOCTOU 窗口；而当路径被外部映射时（`tests/test-webroot-ownership.sh` 用 `rm()` 覆写把 `/usr/bin/vless` 映射到隔离根 `$WORK_ROOT/root/usr-bin/vless`），前置判断查的是**未映射的真实路径**（测试机上不存在）→ `/usr/bin/vless` 这一项的删除被跳过 → 夹具残留 → `FAIL: uninstall left isolated shortcut`。
+- **修法（无条件删除 + 删后复查）**：去掉前置判断，每个路径都无条件走一次 `rm -f`；仅当 `rm` 返回非零**或**删后复查仍存在（`-e` 或悬空 `-L`）才把该路径计入 `_shortcut_left`，末尾汇总清单并返回非零。
+- **保留的 H22 语义**：失败可见性、清单汇总、非零返回，以及「待处理标记只在快捷命令也已清理后才移除」全部不变；仅卸载快捷命令清理一段被改动，协议安装、配置生成、在线更新与菜单其它入口未涉及；已正常安装主机在路径状态稳定、权限正常时行为不变。
+- **发现路径**：由 QA 流程 L4b（隔离命名空间 E2E）发现——`tests/run-ci.sh webroot-e2e` 基线 `9343392`(H21) **PASS**、`f0e56d9`(H22) **FAIL**、打上 H23 修法后重跑 **PASS**；U2 CI 的容器 runner 对 `webroot-e2e` 是条件跳过（日志为 `::warning::`，流水线仍显示绿色），**本次 U2 运行不会通过该用例发现该回归**（未执行，非已通过）。该缺陷本次只在路径被重映射的隔离夹具中复现：在路径状态稳定、权限正常且无重映射时，`/usr/bin/vless` 存在则删除照常执行、不存在则本无内容可删，结果与 H23 一致。
+- **验证边界**：**受验候选为提交 `8ba20b1`**（本行所在提交在其之上仅修改文档及清单、不改产品字节）。该提交上：U2 CI **run 328 success**（4 step 全绿：manifest / hygiene / 版本闸门 / 44 文件语法与 ShellCheck / 9 项静态不变量 / `unit --awk-bin mawk` 32 脚本 + 变异自检 + 身份校验 / `unit --awk-bin gawk` / `stateful-upgrade` / `xray-e2e` / `auth-e2e` / `singbox-e2e`）、L1 预检 PASS、L4b `webroot-e2e` 与 `installer-e2e` 均 PASS（2/2，零跳过）、L5（一次性 LXC）Debian **18 断言**与 Alpine **14 断言**均 0 失败。`webroot-e2e`/`installer-e2e` 在 U2 容器 runner 为条件跳过（`::warning::`，不是通过），由 L4b 补齐。run 322(`2e01b52`)/326(`c00807f`) 仅作历史背景，不构成本候选的门禁结论；**整树门禁不随产品 SHA 跨提交继承**。本版未做公开发布、未推送 tag。
+
+## H22 — 卸载失败可重试且可验证（2026-12-10）
+
+兼容握手：`3.4.10-h22`。产品 SHA-256：`0d2637523d6aa7c29a10ce839df7d8f339e880beecafe5aba7d37da4afd35b1f`。详见 [RELEASE-H22.md](./RELEASE-H22.md)。
+
+- **卸载待处理标记与逐字节校验**：新增 `_uninstall_pending` 谓词与 `$CFG/.uninstall.pending` 标记。谓词要求普通文件（拒绝符号链接），并用 `printf '%s\n' 'vless-uninstall-pending-v1' | cmp -s -` **逐字节**比对——命令替换会剥掉尾部换行并丢弃 NUL 字节，`$(cat ...)` 会把 `"...v1\n\n"`、`"...v1\n\0"` 误判为合法。标记在全部四把锁（两把配置发布锁 + 流量锁 + 数据库锁）已持有、且用户已确认之后才以 `umask 077` + `set -o noclobber` 创建。
+- **入口守卫允许重试**：`do_uninstall` 由 `check_installed || { _warn "未安装"; return; }` 改为 `if ! check_installed && ! _uninstall_pending; then ...`——上一轮已删掉 `config.json`/`db.json` 时，只要标记合法仍可继续卸载。标记路径已存在但内容不合法（含符号链接）时不覆盖、释放已取得的锁并报错；创建失败时先清除半成品标记，清不掉则给出「手工删除 `$CFG/.uninstall.pending` 后重试」的处置指引，避免「标记存在但内容不合法」的永久死锁。
+- **清理阶段排除 `certs/` 并补定向残留复查**：按扩展名的 `find -delete`（`*.json`/`*.join`/`*.yaml`/`*.conf`/`shadowtls-*.env`）统一加 `! -path "$CFG/certs" ! -path "$CFG/certs/*"`，证书目录内文件不得被卸载删除、也不得被误判成残留而阻断卸载；无证书的整目录清理与残留复查额外排除 `.uninstall.pending`。此前这批 `find`/`rm` 的错误码被吞掉，而有证书时又走不到整目录复查，于是「`config.json`/`db.json` 没删掉」会被当成清理成功（标记被清且报成功）；现对同批扩展名与 `installed_protocols`/`Caddyfile` 做定向复查，命中即判定清理失败，有证书时保留分享链接/订阅令牌的既有语义不变。
+- **快捷命令清理失败可见且顺序后移**：由单条 `rm -f ... 2>/dev/null` 改为逐路径「删后仍存在即失败」并汇总清单返回非零；该步骤从清理段中部移到清理与残留复查之后，待处理标记仅在快捷命令也已清理后才移除，移除失败返回非零并保留合法标记供下次重试。
+- **成功事件只宣称已核验部分**：有证书分支由「证书已保留，配置文件已清理」收窄为「证书已保留，配置与数据库已清理（分享链接、订阅令牌、暂停标记与缓存目录按既有语义保留）」；无证书分支补 `_ok "配置文件已清理"`，使两条路径的成功事件都晚于标记清除、可被动态断言。
+- **主菜单重试入口**：`_uninstall_pending` 为真时主菜单不再呈现完整菜单，只给 `13 重试完全卸载`（及 `0 退出`），选择 `13` 直接进入 `do_uninstall`。
+- **新增回归测试**：`tests/test-h21-uninstall-retry.sh`（清理段重放：失败后凭据保留且标记为 `600` 与逐字节合法、注入 `rm`/`printf` 失败、`config.json`/`db.json` 残留不得报成功、有证书时 `certs/` 内文件保留且不误报残留、每例后四把锁均已释放）与 `tests/test-h21-uninstall-menu.sh`（菜单与清理段边界、`absent`/`wrong`/`newline`/`nul`/`directory`/`symlink` 六种非法标记形态逐一证伪、成功事件晚于标记清除、`--worker` 全新源入 + 真实 `init_db`/`pause` 路径）；两者默认以仓库 `vless-server.sh` 为被测对象，可被 `tests/run-ci.sh` 的 `tests/test-*.sh` 通配发现。
+
+## H21 — 新版 Xray 配置预检 `.json` 扩展名兼容热修复版（2026-12-04）
+
+- 卸载清理必须按全局锁序取得两把配置发布锁及流量/数据库锁，任一失败时保留核心配置、数据库/分流规则、WARP 配置及凭据并返回失败；WARP 清理在全部锁取得后执行，锁前服务、cron 和站点清理可能已执行，自动停服标记 `.singbox-stopped-empty` 与站点归属记录 `webroot-placeholder.meta` 属故意清理的状态，不在保留承诺内；保留配置目录与 flock 文件，避免解锁后递归删除干扰等待者。`finalRules` 兼容结论收窄至已测目标。
+
+**指定 stable 有界验证（2026-12-09）**：验证对象为 Xray `26.11.9`、Linux amd64。已验证产品 `install_xray` 真实下载及安装、`26.3.27 → 26.11.9` 二进制更新，以及 VLESS WS+TLS 产品生成配置校验、真实客户端—服务端—HTTP 数据面和隔离安装生命周期。数据面夹具在断网容器的回环接口使用公网形态地址，保留回环拒绝断言；不代表真实公网连通性测试。未覆盖其它架构、其它协议或现有生产部署的在线更新。CI 核心仍固定 `26.3.27`；stable 日后变化须重新评估，以上不是全量兼容保证。
+
+兼容握手：`3.4.10-h21`。产品 SHA-256：`d8b39738c5b2627bdf46630bc8edf7ce130b41b2cdfa216f3034c7e1a44fbece`。详见 [RELEASE-H21.md](./RELEASE-H21.md)。
+
+- **配置原子预检路径修复（Xray 26.11.9+ / BusyBox 兼容）**：`generate_xray_config` 原先在 `$CFG` 下通过 `mktemp "$CFG/config.json.new.XXXXXX"` 创建不带 `.json` 后缀的暂存文件再运行 `xray run -test -format json -c "$stage"`；新版 Xray（实测 `Xray 26.11.9`）即使显式传入 `-format json`，`main/confloader/external` 仍拒绝非 `.json` 扩展名（`unsupported config file extension`），导致全新安装与配置重建失败。现改为同目录 `0700` 隐藏暂存目录 `(umask 077 && mktemp -d "$CFG/.config.json.stage.XXXXXX")` 下生成 `$stage_dir/config.json` 校验并原子替换（模板保持 `XXXXXX` 结尾以兼容 Alpine BusyBox `mktemp`，同时避免 `--suffix` 不兼容）。
+- **Sing-box 暂存路径对称加固**：`generate_singbox_config` 同步改为 `mktemp -d "$CFG/.singbox.json.stage.XXXXXX"` + `singbox.json` 校验与原子替换，统一在成功或任一失败路径清理暂存目录。
+- **单测防假绿加固**：`tests/test-h16-audit-fixes.sh` 的 `install_fake_xray` 增加 `-c` 参数 `.json` 扩展名校验与 `.config.json.stage.*` 残留断言。
+- **候选期交叉复核补强（同属 H21）**：①两个生成器显式拒绝空产物（`jq empty` 对空文件返回 0，否则空配置会被发布上线），`generate_singbox_config` 的 `jq` 合并管道单独检查退出码（该函数以 `|| _sb_rc=$?` 调用，函数体内 `errexit` 被抑制）；②发布前 `chmod 600` 失败不再被 `|| true` 吞掉，改为保留原配置；③`F2` 残留断言原用单条 `ls` 收两个 glob，任一未匹配即被 `!` 翻成通过（假绿），现拆为两条独立断言并补成功路径与空产物回归。
+- **候选期复核遗留项 5.1–5.5 全部合入（同属 H21）**：①5.1 新增 `_reap_stale_stage_dirs`，在持有生成器发布锁后回收被 `SIGKILL`/断电打断遗留的 `.<name>.json.stage.*` 目录（只删目录、不删普通文件）；②5.2 新增 `_atomic_publish_config`，发布前用 `[[ -d "$dst" ]]` 拒绝目录型目标（否则 `mv -f src dir` 会把配置搬进目录并返回 0，静默停在旧配置），不依赖 `mv -T` 以规避旧版 BusyBox 支持矩阵；③5.3 `do_uninstall` 与两个生成器共用 `.reload-apply.{xray,singbox}.lock` 发布锁，并在递归删除前显式清理暂存目录；④5.4 `scripts/check-static-invariants.py` 升至 **9 项**静态结构不变量，新增 INV-9「配置发布事务」，并在 `tests/test-h19-audit-regression.sh` 增 M11 对 9 种回归形态做定向反假绿变异自检 + 1 条未变异对照；⑤5.5 采用**备选 b**：`PINNED_XRAY_VERSION` **维持 `26.3.27`**——候选期 `installer-e2e` 在 `26.11.9` 下 `not ok 3 - real Xray data plane did not return nonce`、同一候选在 `26.3.27` 下 10/10 PASS，故本轮不抬升 pin，该类回归改由 `tests/test-h16-audit-fixes.sh` 的严格桩（`install_fake_xray` 对无 `.json` 扩展名的 `-c` 直接 `rc=23`）加 2 条敏感性断言在单元层持续证伪。**（2026-12-04 归因更正）** 候选期给出的理由「`26.11.9` 与产品生成配置真实数据面不兼容」**不成立、已撤回**。复核结论分两层：①`installer-e2e` 那组失败的原因是 `26.11.9` 起 `freedom` 出站默认 `finalRules` 拦截**非公网目标**，而 E2E 靶机为 loopback/TEST-NET——属夹具靶机选型造成的假象，产品 `vless-ws+tls` 完整形状在 `26.11.9` 上实测 PASS；②候选期四臂归因实验不能支撑原结论，但并非四臂全部无效（2026-12-09 口径收窄）：**仅臂 C**（`tlsSettings.allowInsecure` 替代 pin）**无效**——该字段自 `26.3.27` 起已移除，客户端配置加载即失败、未启动；臂 A/B（pin、pin + `alpn`）与臂 D（`26.11.9` server + 已验证可用的 `26.3.27` client）客户端实际已运行，其失败均由 ① 的默认 `finalRules` 拦截靶机解释，故不能据此排除夹具或 TLS pin/ALPN（修复夹具时另发现自签证书缺 SAN 会被 Go 1.26+ 拒绝，须一并规避）。已测回环目标在两版上均由产品路由层拦截，且一个公网目标在 `26.11.9` 下 PASS；该结果不保证其它目标行为一致，产品 CIDR 未覆盖所有保留网段（例如 `192.0.2.0/24`），详见 USAGE §1.1。使用者说明见 [USAGE.md](./USAGE.md) §1.1。抬 pin 属独立轮次（需重跑 L1a–L5）。
+- **勘误（2026-12-06）**：候选提交 `befc78c` 的提交信息写有 `5.5 PINNED_XRAY_VERSION 26.3.27 -> 26.11.9`，**与事实不符**——`tests/run-ci.sh` 的 `PINNED_XRAY_VERSION` 实际**始终保持 `26.3.27`**，pin 从未抬升（以上文 5.5「维持 `26.3.27`」为准）。已推送的原提交保留不改写，仅以本条更正；产品 SHA-256 不变。详见 [RELEASE-H21.md](./RELEASE-H21.md) §「勘误」。
+
 ## H20 — 全维度安全加固、深模块收敛与发布门禁闭环版（2026-11-28；公开基线 H17 直升包含 H18 + H19 + H20 全部整改）
 
 兼容握手：`3.4.10-h20`。产品 SHA-256：`4f781c66b7d40721281db85f3f66471643c6cf690f60e8e43bb8664a60a92be6`。详见 [RELEASE-H20.md](./RELEASE-H20.md)。
@@ -223,3 +260,5 @@
 - 来源寻址制品与 updater 部分失败收敛；旧库与 `.bak` 保留、全部 helper 尝试、非零诊断。
 - 该历史制品是 H14 real-artifact 升级测试输入；H13 门禁不能代替当前 H14 收据。
 - 更早加固与历史记录保留在 [FIXES.md](./FIXES.md)。早期 H14 SHA `e7c52036949398f10391ac3ae3724558995e42cd7be3b4654de21e6c9d44f137` 是历史草案，不是当前交付身份。
+
+卸载补充：无证书且按全局锁序取得两把配置发布锁及流量、数据库锁后，清除订阅令牌、分享链接及其它残留；保留所有 `*.lock.flock` 文件 inode 与其它锁目录，本次取得的锁目录在结束时释放。清理后复查仍有非锁残留时，先释放全部锁再返回失败，不显示卸载完成。有证书时维持既有保留行为。任一锁获取失败时释放已取得的锁、保留配置并返回失败；此前已尝试停止服务并删除服务单元，需重新执行卸载完成清理。

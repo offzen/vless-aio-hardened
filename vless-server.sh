@@ -30,7 +30,7 @@ readonly RELEASE_CHANNEL="master"
 #   1) 3.4.10-h5 及更早的存量客户端只认语义化版本号，靠它识别本制品并放行下载；
 #   2) 本版更新器用它做"防降级"方向判断（远端更旧一律拒绝）。
 # 格式受老客户端硬约束：^[0-9]+(\.[0-9]+)*(-h[0-9]+)?$，且必须单调递增。
-readonly VERSION="3.4.10-h20"
+readonly VERSION="3.4.10-h23"
 readonly AUTHOR="Chil30"
 readonly REPO_URL="https://github.com/offzen/vless-aio-hardened"
 readonly SCRIPT_RAW_URL="https://raw.githubusercontent.com/offzen/vless-aio-hardened/master/vless-server.sh"
@@ -362,6 +362,31 @@ _lockdir_release() {
 
 _db_lock_acquire() { _lockdir_acquire "${DB_FILE}.lock"; }
 _db_lock_release() { _lockdir_release "${DB_FILE}.lock"; }
+
+# ── 配置发布事务助手（H21 复核 5.1 / 5.2）────────────────────────────────────
+# 回收被中断（SIGKILL / 断电，trap 无法执行）遗留的配置暂存目录。
+# 只允许在**持有对应生成器发布锁**时调用：持锁期间同一生成器不可能并发运行，
+# 因此命中该模式的残留必然是上一次异常终止留下的，删除不会踩到活事务。
+_reap_stale_stage_dirs() {
+    local d
+    for d in "$@"; do
+        [[ -d "$d" ]] || continue
+        rm -rf -- "$d" 2>/dev/null || true
+    done
+}
+
+# 原子发布配置：`mv -f src dst` 在 dst 已是目录时会把 src **搬进** dst 并返回 0，
+# 既没有真正发布、又让调用方误以为成功（配置静默停在旧版本）。
+# 发布前显式拒绝目录型目标（`-d` 跟随符号链接，指向目录的链接同样被拦下）。
+# 刻意不用 `mv -T`：旧版 Alpine BusyBox 不保证支持该选项，此处「先判后搬」语义等价。
+_atomic_publish_config() {
+    local src="$1" dst="$2"
+    if [[ -d "$dst" ]]; then
+        _err "目标 $dst 是目录，拒绝发布配置（已保留原配置）"
+        return 1
+    fi
+    mv -f "$src" "$dst"
+}
 
 # 更新数据库时间戳（调用方必须已持锁）
 _db_touch_unlocked() {
@@ -4162,18 +4187,27 @@ generate_xray_config() {
             return 1
         fi
         _xr_locked=1
+        # 持锁后回收上次被 SIGKILL/断电打断留下的暂存目录（trap 对 SIGKILL 无效）
+        _reap_stale_stage_dirs "$CFG"/.config.json.stage.*
     fi
     _xr_render_body() {
-        local final="$CFG/config.json" stage rc=0
-        stage=$(mktemp "$CFG/config.json.new.XXXXXX") || { _err "无法创建 Xray 配置临时文件"; return 1; }
-        chmod 600 "$stage" 2>/dev/null || true
+        local final="$CFG/config.json" stage_dir stage rc=0
+        stage_dir=$(umask 077 && mktemp -d "$CFG/.config.json.stage.XXXXXX") || { _err "无法创建 Xray 配置临时文件"; return 1; }
+        stage="$stage_dir/config.json"
         _XRAY_OUT="$stage" _generate_xray_config_render || rc=$?
         if [[ $rc -ne 0 ]]; then
-            rm -f "$stage"
+            rm -rf -- "$stage_dir"
             return "$rc"
         fi
+        chmod 600 "$stage" 2>/dev/null || true
+        # 空文件会被 `jq empty` 判为合法（零文档），必须先显式拒绝，否则会把空配置发布上线
+        if [[ ! -s "$stage" ]]; then
+            rm -rf -- "$stage_dir"
+            _err "生成的 Xray 配置为空，已保留原配置"
+            return 1
+        fi
         if ! jq empty "$stage" 2>/dev/null; then
-            rm -f "$stage"
+            rm -rf -- "$stage_dir"
             _err "生成的 Xray 配置不是合法 JSON，已保留原配置"
             return 1
         fi
@@ -4183,13 +4217,15 @@ generate_xray_config() {
             command -v timeout >/dev/null 2>&1 && to=(timeout 30)
             test_out=$("${to[@]}" xray run -test -format json -c "$stage" 2>&1) || test_rc=$?
             if [[ $test_rc -ne 0 ]]; then
-                rm -f "$stage"
+                rm -rf -- "$stage_dir"
                 _err "Xray 配置校验失败(xray run -test)，已保留原配置: $(printf '%s' "$test_out" | tail -n 3 | tr '\n' ' ')"
                 return 1
             fi
         fi
-        chmod 600 "$stage" 2>/dev/null || true
-        mv -f "$stage" "$final" || { rm -f "$stage"; _err "无法替换 $final"; return 1; }
+        # 发布前必须确认 0600 生效：否则会把带凭据的配置以默认 umask 权限落到可遍历的 $CFG
+        chmod 600 "$stage" 2>/dev/null || { rm -rf -- "$stage_dir"; _err "无法设置 $stage 权限，已保留原配置"; return 1; }
+        _atomic_publish_config "$stage" "$final" || { rm -rf -- "$stage_dir"; _err "无法替换 $final"; return 1; }
+        rm -rf -- "$stage_dir"
         return 0
     }
     _xr_render_body || _xr_rc=$?
@@ -5556,6 +5592,13 @@ get_protocol() {
 check_root()      { [[ $EUID -ne 0 ]] && { _err "请使用 root 权限运行"; exit 1; }; }
 check_cmd()       { command -v "$1" &>/dev/null; }
 check_installed() { [[ -d "$CFG" && ( -f "$CFG/config.json" || -f "$CFG/db.json" ) ]]; }
+_uninstall_pending() {
+    [[ -f "$CFG/.uninstall.pending" && ! -L "$CFG/.uninstall.pending" ]] || return 1
+    # 必须逐字节比对（含尾随换行与 NUL）：命令替换会剥掉尾部换行、并丢弃 NUL 字节，
+    # 用 $(cat) 比较会把 "...v1\n\n" 或 "...v1\n\0" 也判为合法（H21 复核 I1 + 复审 N1）。
+    # cmp 在脚本内已有先例（配置发布/自动更新校验），此处复用同一依赖。
+    printf '%s\n' 'vless-uninstall-pending-v1' | cmp -s - "$CFG/.uninstall.pending"
+}
 get_role()        { [[ -f "$CFG/role" ]] && cat "$CFG/role" || echo ""; }
 is_paused()       { [[ -f "$CFG/paused" ]]; }
 
@@ -10230,6 +10273,8 @@ generate_singbox_config() {
             return 1
         fi
         _sb_locked=1
+        # 持锁后回收上次被 SIGKILL/断电打断留下的暂存目录（trap 对 SIGKILL 无效）
+        _reap_stale_stage_dirs "$CFG"/.singbox.json.stage.*
     fi
     _sb_render_body() {
     # 不再在渲染前删除旧配置：渲染到临时文件、校验通过后才原子替换，失败时保留原配置。
@@ -10914,17 +10959,24 @@ generate_singbox_config() {
     fi
     
     # 合并配置并原子写入文件（0600 保护密钥，不生成 v2ray_api）
-    local sb_tmp
-    sb_tmp=$(mktemp "$CFG/singbox.json.tmp.XXXXXX") || { _err "Sing-box 临时文件创建失败"; return 1; }
-    chmod 600 "$sb_tmp" 2>/dev/null || true
-    echo "$base_config" | jq \
+    local sb_stage_dir sb_tmp
+    sb_stage_dir=$(umask 077 && mktemp -d "$CFG/.singbox.json.stage.XXXXXX") || { _err "Sing-box 临时文件创建失败"; return 1; }
+    sb_tmp="$sb_stage_dir/singbox.json"
+    # `_sb_render_body` 以 `|| _sb_rc=$?` 调用，函数体内 errexit 被抑制，合并管道失败不会自动中断，
+    # 必须显式检查状态：否则 jq 失败留下的空文件会通过 `jq empty`（零文档）并被发布上线。
+    if ! echo "$base_config" | jq \
         --argjson ibs "$inbounds" \
-        '.inbounds = $ibs' > "$sb_tmp"
+        '.inbounds = $ibs' > "$sb_tmp"; then
+        rm -rf -- "$sb_stage_dir"
+        _err "Sing-box 配置合并失败，已保留原配置"
+        return 1
+    fi
+    chmod 600 "$sb_tmp" 2>/dev/null || true
     
-    # 验证配置
-    if ! jq empty "$sb_tmp" 2>/dev/null; then
-        rm -f "$sb_tmp"
-        _err "Sing-box 配置 JSON 格式错误"
+    # 验证配置（空文件会被 `jq empty` 判为合法，故显式拒绝空产物）
+    if [[ ! -s "$sb_tmp" ]] || ! jq empty "$sb_tmp" 2>/dev/null; then
+        rm -rf -- "$sb_stage_dir"
+        _err "Sing-box 配置 JSON 格式错误或为空"
         return 1
     fi
     # 原生校验（若已安装 sing-box）：失败则保留原配置、不覆盖
@@ -10934,13 +10986,16 @@ generate_singbox_config() {
         command -v timeout >/dev/null 2>&1 && sb_to=(timeout 30)
         sb_out=$("${sb_to[@]}" sing-box check -c "$sb_tmp" 2>&1) || sb_rc=$?
         if [[ $sb_rc -ne 0 ]]; then
-            rm -f "$sb_tmp"
+            rm -rf -- "$sb_stage_dir"
             _err "Sing-box 配置校验失败(sing-box check)，已保留原配置: $(printf '%s' "$sb_out" | tail -n 3 | tr '\n' ' ')"
             return 1
         fi
     fi
-    mv -f "$sb_tmp" "$CFG/singbox.json"
+    # 发布前必须确认 0600 生效（理由同 Xray 分支）
+    chmod 600 "$sb_tmp" 2>/dev/null || { rm -rf -- "$sb_stage_dir"; _err "无法设置 sing-box 配置权限，已保留原配置"; return 1; }
+    _atomic_publish_config "$sb_tmp" "$CFG/singbox.json" || { rm -rf -- "$sb_stage_dir"; _err "无法替换 $CFG/singbox.json"; return 1; }
     chmod 600 "$CFG/singbox.json" 2>/dev/null || true
+    rm -rf -- "$sb_stage_dir"
     
     _ok "Sing-box 配置生成成功 ($success_count 个协议)"
     return 0
@@ -19610,7 +19665,7 @@ show_server_info() {
 }
 
 do_uninstall() {
-    check_installed || { _warn "未安装"; return; }
+    if ! check_installed && ! _uninstall_pending; then _warn "未安装"; return; fi
     read -rp "  确认卸载? [y/N]: " confirm
     [[ ! "$confirm" =~ ^[yY]$ ]] && return
 
@@ -19627,26 +19682,6 @@ do_uninstall() {
     # 移除本项目的定时任务（否则卸载后 cron 仍每分钟调用已不存在的脚本）
     _cron_remove "--sync-traffic" >/dev/null 2>&1 || true
     _cron_remove "--check-expire" >/dev/null 2>&1 || true
-    
-    # 卸载 WARP (如果已安装)
-    # 明确区分「本项目使用过（warp_mode=official）」与「软件包由本项目安装（warp_official_owned=true）」：
-    # 复用主机已有官方客户端或历史归属未知时，绝不断开、不停用 warp-svc、不卸载 cloudflare-warp 软件包。
-    local warp_st=$(warp_status 2>/dev/null)
-    local warp_mode=$(db_get_warp_mode 2>/dev/null)
-    if [[ "$warp_st" == "configured" || "$warp_st" == "connected" || "$warp_st" == "registered" \
-          || "$warp_mode" == "official" || -f "$WARP_CONF_FILE" ]]; then
-        _info "清理 WARP 配置..."
-        if [[ "$warp_mode" == "official" ]]; then
-            uninstall_warp_official || _warn "卸载 cloudflare-warp 软件包失败，请手工清理"
-        fi
-        # 清理 WGCF 相关文件
-        rm -f "$CFG/warp.json" 2>/dev/null
-        rm -f /usr/local/bin/wgcf 2>/dev/null
-        rm -f ~/.wgcf-account.toml 2>/dev/null
-        # 清理分流配置
-        db_clear_routing_rules 2>/dev/null
-        _ok "WARP 集成已清理"
-    fi
     
     # 清理伪装网页服务和订阅文件
     local cleaned_items=()
@@ -19732,23 +19767,149 @@ do_uninstall() {
     _info "删除配置目录..."
     
     # 证书目录与域名记录留在 $CFG/certs 内（禁止复制到全局可写的 /tmp 目录）
+    # 与两个生成器共用发布锁：卸载的递归删除若与并发的配置重建交错，会出现
+    # 「刚生成的 config.json 被卸载删掉」或「删除后又落回一份新配置」的半成品状态（H21 复核 5.3）。
+    # 随后按全局锁序（.reload-apply.<core> → traffic → db）再取 traffic/db 锁，排除在途流量入账与写库事务；
+    # 前一把失败即不再尝试后续，任一失败都先逆序释放已取得的锁、不做任何清理并返回失败。
+    local _un_xr_lock="" _un_sb_lock="" _un_tr_lock="" _un_left=""
+    local _un_xr_locked=0 _un_sb_locked=0 _un_tr_locked=0 _un_db_locked=0
+    if [[ -d "$CFG" ]]; then
+        _un_xr_lock="$CFG/.reload-apply.xray.lock"
+        _un_sb_lock="$CFG/.reload-apply.singbox.lock"
+        _un_tr_lock=$(_traffic_lock_dir)
+        mkdir -p -m 700 "$CFG/cache" 2>/dev/null || true
+        _lockdir_acquire "$_un_xr_lock" 50 && _un_xr_locked=1
+        [[ $_un_xr_locked -eq 1 ]] && _lockdir_acquire "$_un_sb_lock" 50 && _un_sb_locked=1
+        [[ $_un_sb_locked -eq 1 ]] && _lockdir_acquire "$_un_tr_lock" 50 && _un_tr_locked=1
+        [[ $_un_tr_locked -eq 1 ]] && _db_lock_acquire && _un_db_locked=1
+        if [[ $_un_db_locked -ne 1 ]]; then
+            [[ $_un_tr_locked -eq 1 ]] && _lockdir_release "$_un_tr_lock"
+            [[ $_un_sb_locked -eq 1 ]] && _lockdir_release "$_un_sb_lock"
+            [[ $_un_xr_locked -eq 1 ]] && _lockdir_release "$_un_xr_lock"
+            _err "配置发布/流量/数据库锁未全部获取，已保留核心配置、数据库/分流规则、WARP配置及凭据；服务、定时任务和站点清理可能已执行（含自动停服标记及站点归属记录）；已尝试停止服务并删除服务单元，请稍后重新执行卸载以完成配置清理"
+            return 1
+        fi
+        # 在全部锁已持有且用户已确认后建立待处理标记；失败时释放锁并保留配置。
+        if [[ -e "$CFG/.uninstall.pending" || -L "$CFG/.uninstall.pending" ]]; then
+            if ! _uninstall_pending; then
+                [[ $_un_db_locked -eq 1 ]] && _db_lock_release
+                [[ $_un_tr_locked -eq 1 ]] && _lockdir_release "$_un_tr_lock"
+                [[ $_un_sb_locked -eq 1 ]] && _lockdir_release "$_un_sb_lock"
+                [[ $_un_xr_locked -eq 1 ]] && _lockdir_release "$_un_xr_lock"
+                _err "卸载待处理标记路径不安全（$CFG/.uninstall.pending 不是合法标记）：请先手工删除该路径后重试卸载"
+                return 1
+            fi
+        else
+            if ! ( umask 077; set -o noclobber; printf '%s\n' 'vless-uninstall-pending-v1' > "$CFG/.uninstall.pending" ); then
+                [[ -f "$CFG/.uninstall.pending" && ! -L "$CFG/.uninstall.pending" ]] && rm -f "$CFG/.uninstall.pending" 2>/dev/null
+                [[ $_un_db_locked -eq 1 ]] && _db_lock_release
+                [[ $_un_tr_locked -eq 1 ]] && _lockdir_release "$_un_tr_lock"
+                [[ $_un_sb_locked -eq 1 ]] && _lockdir_release "$_un_sb_lock"
+                [[ $_un_xr_locked -eq 1 ]] && _lockdir_release "$_un_xr_lock"
+                # 半成品标记必须确认已清除，否则下一轮会因「标记存在但内容不合法」而永久拒绝重试
+                # （复审 N3）。清不掉时给出可执行的处置指引，而不是留一个静默死锁。
+                if [[ -e "$CFG/.uninstall.pending" || -L "$CFG/.uninstall.pending" ]]; then
+                    _err "无法创建卸载待处理标记，且残留标记无法清除：请手工删除 $CFG/.uninstall.pending 后重试卸载"
+                else
+                    _err "无法创建卸载待处理标记"
+                fi
+                return 1
+            fi
+        fi
+        # 暂存目录不是正式配置，先整目录清掉，避免下面按 *.json 递归删除只删掉目录内容
+        _reap_stale_stage_dirs "$CFG"/.config.json.stage.* "$CFG"/.singbox.json.stage.*
+    fi
+    # WARP 官方卸载会写回数据库归属；必须在四把锁全部取得后才执行。
+    # 卸载 WARP (如果已安装)
+    # 明确区分「本项目使用过（warp_mode=official）」与「软件包由本项目安装（warp_official_owned=true）」：
+    # 复用主机已有官方客户端或历史归属未知时，绝不断开、不停用 warp-svc、不卸载 cloudflare-warp 软件包。
+    local warp_st=$(warp_status 2>/dev/null)
+    local warp_mode=$(db_get_warp_mode 2>/dev/null)
+    if [[ "$warp_st" == "configured" || "$warp_st" == "connected" || "$warp_st" == "registered" \
+          || "$warp_mode" == "official" || -f "$WARP_CONF_FILE" ]]; then
+        _info "清理 WARP 配置..."
+        if [[ "$warp_mode" == "official" ]]; then
+            uninstall_warp_official || _warn "卸载 cloudflare-warp 软件包失败，请手工清理"
+        fi
+        # 清理 WGCF 相关文件
+        rm -f /usr/local/bin/wgcf 2>/dev/null
+        rm -f ~/.wgcf-account.toml 2>/dev/null
+        _info "WARP 外部组件清理已尝试；集成配置由下方统一清理"
+    fi
+
     # 删除配置目录（但保留证书）
-    find "$CFG" -name "*.json" -delete 2>/dev/null
-    find "$CFG" -name "*.join" -delete 2>/dev/null
-    find "$CFG" -name "*.yaml" -delete 2>/dev/null
-    find "$CFG" -name "*.conf" -delete 2>/dev/null
-    find "$CFG" -name "shadowtls-*.env" -delete 2>/dev/null
+    # 证书目录一律排除：契约要求 certs 内文件不得被卸载删除，故扩展名清理与残留复查都不进入 certs
+    # （复审 N2：否则 certs 下的 *.json/*.conf 会被删掉，或被误判成"残留"而阻断卸载）。
+    find "$CFG" -name "*.json" ! -path "$CFG/certs" ! -path "$CFG/certs/*" -delete 2>/dev/null
+    find "$CFG" -name "*.join" ! -path "$CFG/certs" ! -path "$CFG/certs/*" -delete 2>/dev/null
+    find "$CFG" -name "*.yaml" ! -path "$CFG/certs" ! -path "$CFG/certs/*" -delete 2>/dev/null
+    find "$CFG" -name "*.conf" ! -path "$CFG/certs" ! -path "$CFG/certs/*" -delete 2>/dev/null
+    find "$CFG" -name "shadowtls-*.env" ! -path "$CFG/certs" ! -path "$CFG/certs/*" -delete 2>/dev/null
     rm -f "$CFG/installed_protocols" "$CFG/Caddyfile" 2>/dev/null
-    
-    # 如果没有证书，删除整个目录
-    if [[ ! -d "$CFG/certs" ]]; then
-        rm -rf -- "$CFG"
-    else
-        _ok "证书已保留，配置文件已清理，下次安装将自动复用证书"
+    # 无证书时恢复完全清理：持全部四把锁删除分享链接、订阅令牌、暂停标记等全部残留，
+    # 仅保留各锁目录（含持有者 pid）与 *.lock.flock 文件，等待者与新写者仍锁同一 inode。
+    # 含锁的目录（如 cache/）因非空而删不掉属预期，故不看 find 退出码，改为复查：仍有非锁文件、
+    # 可删的空目录，或复查本身失败，即判定清理失败（释放锁后返回失败）。有证书时维持既有保留语义不变。
+    if [[ $_un_db_locked -eq 1 && ! -d "$CFG/certs" ]]; then
+        find "$CFG" -mindepth 1 -depth ! -path "$CFG/.uninstall.pending" ! -name '*.lock' ! -name '*.lock.flock' ! -path '*.lock/*' \
+            -delete 2>/dev/null
+        _un_left=$(find "$CFG" -mindepth 1 ! -path "$CFG/.uninstall.pending" ! -name '*.lock' ! -name '*.lock.flock' ! -path '*.lock/*' \
+            \( ! -type d -o -empty \) -print 2>/dev/null) || _un_left="${_un_left:-$CFG}"
+    fi
+    # 上面按扩展名的那批 find -delete / rm -f 全部吞掉了错误码；有证书时又不走整目录复查，
+    # 于是「config.json / db.json 没删掉」会被当成清理成功：标记被清、还报「配置文件已清理」，
+    # 既丢可重试性又是假成功（H21 复核 I2）。这里只复查本段自己负责的产物，
+    # 不动「有证书时保留分享链接/订阅令牌」的既有语义。
+    if [[ $_un_db_locked -eq 1 && -z "$_un_left" ]]; then
+        local _un_glob_residue=""
+        _un_glob_residue=$(find "$CFG" -mindepth 1 ! -path "$CFG/certs" ! -path "$CFG/certs/*" \
+            \( -name '*.json' -o -name '*.join' -o -name '*.yaml' -o -name '*.conf' \
+               -o -name 'shadowtls-*.env' -o -name 'installed_protocols' -o -name 'Caddyfile' \) \
+            -print 2>/dev/null) || _un_glob_residue="${_un_glob_residue:-$CFG}"
+        [[ -n "$_un_glob_residue" ]] && _un_left="$_un_glob_residue"
+    fi
+    [[ $_un_db_locked -eq 1 ]] && _db_lock_release
+    [[ $_un_tr_locked -eq 1 ]] && _lockdir_release "$_un_tr_lock"
+    [[ $_un_sb_locked -eq 1 ]] && _lockdir_release "$_un_sb_lock"
+    [[ $_un_xr_locked -eq 1 ]] && _lockdir_release "$_un_xr_lock"
+    if [[ -n "$_un_left" ]]; then
+        _err "配置残留清理失败（如 ${_un_left%%$'\n'*}），可能仍含凭据；已尝试停止服务并删除服务单元，请排查后重新执行卸载"
+        return 1
     fi
     
     _info "删除快捷命令..."
-    rm -f /usr/local/bin/vless /usr/local/bin/vless.sh /usr/local/bin/vless-server.sh /usr/bin/vless 2>/dev/null
+    local _shortcut_left="" _shortcut_path=""
+    # 不做「存在才删」的前置判断：rm -f 本身幂等且对缺失路径静默，前置判断只会引入
+    # TOCTOU 窗口；且当路径被外部映射（测试夹具把 /usr/bin/vless 映射到隔离根）时，
+    # 前置判断查的是未映射的真实路径，会直接跳过删除而留下残留（H23 回归：webroot-e2e）。
+    # 正确语义是「无条件尝试删除 + 删后复查」，复查仍存在才计失败。
+    for _shortcut_path in /usr/local/bin/vless /usr/local/bin/vless.sh /usr/local/bin/vless-server.sh /usr/bin/vless; do
+        if ! rm -f "$_shortcut_path" 2>/dev/null || [[ -e "$_shortcut_path" || -L "$_shortcut_path" ]]; then
+            [[ -n "$_shortcut_left" ]] && _shortcut_left+=$'\n'
+            _shortcut_left+="$_shortcut_path"
+        fi
+    done
+    if [[ -n "$_shortcut_left" ]]; then
+        _err "快捷命令清理失败（如 ${_shortcut_left%%$'\n'*}），请手工清理后重试卸载"
+        return 1
+    fi
+
+    # 快捷命令也已清理后才移除待处理标记；失败时保留合法标记，供下一次卸载重试。
+    if ! rm -f "$CFG/.uninstall.pending" 2>/dev/null || [[ -e "$CFG/.uninstall.pending" || -L "$CFG/.uninstall.pending" ]]; then
+        _err "配置残留清理失败（如 $CFG/.uninstall.pending），可能仍含凭据；已尝试停止服务并删除服务单元，请排查后重新执行卸载"
+        return 1
+    fi
+
+    # 保留 CFG 和 flock 文件：删除锁路径会让等待者与新写者锁住不同 inode。
+    # 两条路径都必须给出「清理已核验」的成功事件，且都必须晚于标记清除：
+    # 无证书分支此前没有事件落在清理段内，导致该顺序无法被动态断言（H21 复核 I5）。
+    if [[ -d "$CFG/certs" ]]; then
+        # 只宣称被真正核验过的部分（config/db），并把实际保留项逐一列出：
+        # 有证书时 paused/cache 等也按既有语义保留，笼统说"配置文件已清理"属过度声明（复审 N6）。
+        _ok "证书已保留，配置与数据库已清理（分享链接、订阅令牌、暂停标记与缓存目录按既有语义保留），下次安装将自动复用证书"
+    else
+        _ok "配置文件已清理"
+    fi
     
     # Caddy 可能被其它站点或 unit 共享。即使 DB/join/Caddyfile 表明本项目用过
     # NaïveProxy，也只停止本项目 unit；不按进程名终止，也不删除共享二进制。
@@ -28049,6 +28210,8 @@ main_menu() {
             _item "13" "完全卸载"
             _item "14" "重建全部配置 (手改 db 后生效)"
             echo -e "  ${D}提示: 配置文件为 db.json 派生产物；手改 db 后请用「14 重建全部配置」生效${NC}"
+        elif _uninstall_pending; then
+            _item "13" "重试完全卸载"
         else
             _item "1" "安装协议"
             echo -e "  ${D}───────────────────────────────────────────${NC}"
@@ -28078,6 +28241,12 @@ main_menu() {
                 12) do_update ;;
                 13) do_uninstall ;;
                 14) if _regenerate_proxy_configs; then _ok "配置已重建并重载"; else _err "配置重建或重载失败，请按上方提示检查（原配置已保留）"; fi; _pause ;;
+                0) exit 0 ;;
+                *) _err "无效选择"; skip_pause=true ;;
+            esac
+        elif _uninstall_pending; then
+            case $choice in
+                13) do_uninstall ;;
                 0) exit 0 ;;
                 *) _err "无效选择"; skip_pause=true ;;
             esac

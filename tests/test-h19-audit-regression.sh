@@ -513,6 +513,41 @@ sec_h19_mutations() ( fresh_env h19mut
     ) )
     check 'Mutation M10 (F04/D8): removing is_paused guard in _rebuild_and_reload_singbox_impl starts paused singbox while real product keeps it stopped' \
         bash -c '[[ "$1" -eq 0 && "$2" -eq 1 ]]' _ "$m10_real_active" "$m10_mut_active"
+
+    # M11 (H21 复核 5.4): INV-9「配置发布事务」静态不变量必须本身是活门禁——
+    # 对每一种真实回归形态的变异体都必须变红，否则它就是一条假绿断言。
+    local inv_root="$SEC/inv9" inv_clean inv_gate
+    mkdir -p "$inv_root/scripts"
+    cp "$ROOT/scripts/check-static-invariants.py" "$inv_root/scripts/"
+    cp "$ROOT/vless-server.sh" "$inv_root/vless-server.sh"
+    cp "$ROOT/migrate-anytls-singbox.sh" "$inv_root/migrate-anytls-singbox.sh" 2>/dev/null || true
+    inv_clean="$inv_root/vless-server.sh.clean"; cp "$inv_root/vless-server.sh" "$inv_clean"
+    inv_gate="$inv_root/scripts/check-static-invariants.py"
+    check 'Mutation M11 (INV-9): unmutated candidate passes the invariant gate (control)' \
+        python3 "$inv_gate"
+    inv9_mut() { # inv9_mut <desc> <sed-expr>
+        local desc="$1" expr="$2"
+        cp "$inv_clean" "$inv_root/vless-server.sh"
+        sed -i "$expr" "$inv_root/vless-server.sh"
+        if diff -q "$inv_clean" "$inv_root/vless-server.sh" >/dev/null 2>&1; then
+            echo "FAIL Mutation M11 (INV-9): mutant expression was a no-op: $desc" >>"$RESULTS"
+            printf '  FAIL Mutation M11 no-op mutant: %s\n' "$desc" >&2
+            return 0
+        fi
+        check "Mutation M11 (INV-9): gate rejects mutant [$desc]" \
+            bash -c '! python3 "$1" >/dev/null 2>&1' _ "$inv_gate"
+        cp "$inv_clean" "$inv_root/vless-server.sh"
+    }
+    inv9_mut 'legacy extension-less xray stage token' 's/\.config\.json\.stage\.XXXXXX/config.json.new.XXXXXX/'
+    inv9_mut 'legacy extension-less singbox stage token' 's/\.singbox\.json\.stage\.XXXXXX/singbox.json.tmp.XXXXXX/'
+    inv9_mut 'empty-artifact check removed (xray)' '0,/if \[\[ ! -s "\$stage" \]\]; then/{/if \[\[ ! -s "\$stage" \]\]; then/,+3d}'
+    inv9_mut 'pre-publish chmod swallowed with || true' 's|chmod 600 "\$stage" 2>/dev/null \|\| { rm -rf|chmod 600 "$stage" 2>/dev/null \|\| true; { rm -rf|'
+    inv9_mut 'bare mv -f instead of the publish helper' 's|_atomic_publish_config "\$stage" "\$final"|mv -f "$stage" "$final"|'
+    inv9_mut 'abandoned stage dir not reclaimed (xray)' '/_reap_stale_stage_dirs "\$CFG"\/\.config\.json\.stage\.\*/d'
+    inv9_mut 'abandoned stage dir not reclaimed (singbox)' '/_reap_stale_stage_dirs "\$CFG"\/\.singbox\.json\.stage\.\*/d'
+    inv9_mut 'publish helper without directory-target guard' 's|if \[\[ -d "\$dst" \]\]; then|if false; then|'
+    inv9_mut 'uninstall stops sharing the publish locks' '/_lockdir_acquire "\$_un_\(xr\|sb\)_lock" 50/d'
+    cp "$inv_clean" "$inv_root/vless-server.sh"
 )
 
 for sec in sec_d4_d5_traffic_integrity sec_d8_d12_f04_closure sec_d2_d3_cert_protection sec_d9_d10_d11_clash_external sec_h19_mutations; do

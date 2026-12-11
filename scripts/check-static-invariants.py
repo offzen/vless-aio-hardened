@@ -24,6 +24,14 @@ ShellCheck on outer Bash files cannot catch on its own:
          and `$CFG/certs/server.crt` (never hardcoded `/etc/vless-reality/certs/`),
          `generate_singbox_config` `anytls` branch uses `_anytls_secure`, and
          `_apply_configs_cli` refreshes `create_server_scripts` and guards `--ensure-singbox`.
+  INV-9: Config publish transaction invariants (H21 cross-review §5.4). Both config
+         generators must stage under a `0700` `.<name>.json.stage.XXXXXX` directory whose
+         file ends in `.json` (extension-sensitive `xray run -test` rejects other suffixes),
+         must explicitly reject empty artifacts (`jq empty` accepts zero documents), must
+         publish through `_atomic_publish_config` (which refuses a directory target, where
+         `mv -f src dir` would silently move inside and return 0), must hard-fail on the
+         pre-publish `chmod 600` instead of `|| true`, and must reap abandoned stage dirs
+         while holding the publish lock. `do_uninstall` must share both publish locks.
 """
 from __future__ import annotations
 
@@ -313,6 +321,64 @@ def main() -> int:
     if re.search(r'svc\s+restart\s+vless-watchdog[^\n]*\|\|\s*true', apply_code):
         err("INV-8", "_apply_configs_cli must not silently swallow vless-watchdog restart failure with `|| true`")
 
+    # ── INV-9: Config publish transaction invariants ──────────────────────────
+    publish_code = strip_comments([l for _, l in extract_function(v_lines, "_atomic_publish_config")])
+    if not publish_code:
+        err("INV-9", "missing _atomic_publish_config (config publish must go through it)")
+    elif '[[ -d "$dst" ]]' not in publish_code:
+        err("INV-9", "_atomic_publish_config must refuse a directory target (`[[ -d \"$dst\" ]]`) "
+                     "before `mv -f`, otherwise mv silently moves the config inside the directory")
+
+    reap_code = strip_comments([l for _, l in extract_function(v_lines, "_reap_stale_stage_dirs")])
+    if not reap_code:
+        err("INV-9", "missing _reap_stale_stage_dirs (abandoned stage dirs must be reclaimed)")
+    elif '[[ -d "$d" ]]' not in reap_code:
+        err("INV-9", "_reap_stale_stage_dirs must only remove directories (`[[ -d \"$d\" ]]`)")
+
+    for fn, stage_token, stage_file, legacy_token in (
+        ("generate_xray_config", ".config.json.stage.XXXXXX", 'chmod 600 "$stage"', "config.json.new."),
+        ("generate_singbox_config", ".singbox.json.stage.XXXXXX", 'chmod 600 "$sb_tmp"', "singbox.json.tmp"),
+    ):
+        body_lines = [l for _, l in extract_function(v_lines, fn)]
+        body = strip_comments(body_lines)
+        if not body:
+            err("INV-9", f"could not extract {fn}")
+            continue
+        if stage_token not in body:
+            err("INV-9", f"{fn} must stage under `{stage_token}` so the staged file keeps a .json suffix")
+        if legacy_token in body:
+            err("INV-9", f"{fn} still uses the extension-less legacy staging token `{legacy_token}`")
+        if "[[ ! -s " not in body:
+            err("INV-9", f"{fn} must explicitly reject an empty artifact (`[[ ! -s ... ]]`): "
+                         "`jq empty` returns 0 for zero documents")
+        if "_atomic_publish_config" not in body:
+            err("INV-9", f"{fn} must publish via _atomic_publish_config instead of a bare `mv -f`")
+        if "_reap_stale_stage_dirs" not in body:
+            err("INV-9", f"{fn} must reclaim abandoned stage dirs while holding the publish lock")
+        # 只判「发布前最后一次 chmod」：渲染早期那次 best-effort chmod 无害（暂存目录本身 0700），
+        # 但真正守住凭据权限的是紧邻发布的那次，它必须硬失败而不是 `|| true`。
+        chmods = [l for l in body_lines if stage_file in l and "chmod" in l and not l.strip().startswith("#")]
+        if not chmods:
+            err("INV-9", f"{fn} is missing the pre-publish `{stage_file}` chmod")
+        elif re.search(r"\|\|\s*true", chmods[-1]):
+            err("INV-9", f"{fn} swallows the pre-publish `chmod` failure with `|| true` "
+                         "(credentials would be published with default umask)")
+
+    uninstall_lines = [l for _, l in extract_function(v_lines, "do_uninstall")]
+    uninstall_code = strip_comments(uninstall_lines)
+    for lock in (".reload-apply.xray.lock", ".reload-apply.singbox.lock"):
+        if lock not in uninstall_code:
+            err("INV-9", f"do_uninstall must share the publish lock `{lock}` with the generators "
+                         "(concurrent uninstall vs config rebuild otherwise races)")
+    # 必须是真的 acquire 调用（排除 `declare -F _lockdir_acquire` 这类能力探测行）
+    acquire_calls = [
+        l for l in uninstall_lines
+        if "_lockdir_acquire" in l and "declare -F" not in l and not l.strip().startswith("#")
+    ]
+    if len(acquire_calls) < 2:
+        err("INV-9", "do_uninstall must acquire both publish locks via _lockdir_acquire "
+                     f"(found {len(acquire_calls)} call(s))")
+
     if errors:
         for e in errors:
             print(f"FAIL: {e}", file=sys.stderr)
@@ -320,7 +386,7 @@ def main() -> int:
 
     print(
         f"PASS: static structural invariants verified "
-        f"(8 invariants; {openrc_count} OpenRC/POSIX heredocs sh -n, {bash_gen_count} generated bash heredocs bash -n)"
+        f"(9 invariants; {openrc_count} OpenRC/POSIX heredocs sh -n, {bash_gen_count} generated bash heredocs bash -n)"
     )
     return 0
 

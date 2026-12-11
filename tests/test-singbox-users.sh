@@ -12,8 +12,19 @@ DB_FILE="$CFG/db.json"
 export CFG DB_FILE
 
 # ---- 从真实脚本中抽取 generate_singbox_config ----
-awk '/^generate_singbox_config\(\)/{f=1} f{print} f&&/^}$/{exit}' "$SCRIPT" > /tmp/h4-gsb.sh
+# 抽取的是真实函数体，因此它依赖的配置发布助手必须一并抽取：
+#   _atomic_publish_config  发布事务（拒绝目录型目标）
+#   _reap_stale_stage_dirs  持锁回收被中断遗留的暂存目录
+# 少抽任何一个都会在运行期以 "command not found" 失败（H21 复核 5.1/5.2 引入）。
+{
+    awk '/^generate_singbox_config\(\)/{f=1} f{print} f&&/^}$/{exit}' "$SCRIPT"
+    awk '/^_reap_stale_stage_dirs\(\)/{f=1} f{print} f&&/^}$/{exit}' "$SCRIPT"
+    awk '/^_atomic_publish_config\(\)/{f=1} f{print} f&&/^}$/{exit}' "$SCRIPT"
+} > /tmp/h4-gsb.sh
 [[ -s /tmp/h4-gsb.sh ]] || { echo "抽取失败"; exit 2; }
+for dep in _reap_stale_stage_dirs _atomic_publish_config; do
+    grep -q "^${dep}()" /tmp/h4-gsb.sh || { echo "抽取失败：缺少依赖函数 ${dep}"; exit 2; }
+done
 
 # ---- 桩函数：从 db.json 读取 ----
 db_get() { jq -c --arg c "$1" --arg p "$2" '.[$c][$p] // empty' "$DB_FILE" 2>/dev/null; }
