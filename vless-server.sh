@@ -7251,7 +7251,10 @@ install_deps() {
         # dpkg -l 对残留配置(rc)/未配置(iU) 仍返回 0，不能作为安装完整依据。
         local missing="" dep cmd
         for dep in $deps; do
-            _dpkg_pkg_installed "$dep" || missing="$missing $dep"
+            _dpkg_pkg_installed "$dep" && continue
+            # Debian 13+ 中 dnsutils 仅为虚拟包名，实际由 bind9-dnsutils 提供
+            [[ "$dep" == "dnsutils" ]] && _dpkg_pkg_installed bind9-dnsutils && continue
+            missing="$missing $dep"
         done
         for cmd in "${req_cmds[@]}"; do
             command -v "$cmd" >/dev/null 2>&1 || missing="$missing cmd:$cmd"
